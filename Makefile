@@ -2,9 +2,11 @@
 #
 # Plain make, no autotools: the same kind of build the SIMH simulator uses.
 #
-#   make              build bin/imp-panel-test and bin/imp-panel-test2
-#   make privileges   give that binary cap_sys_nice (and the setuid bit the
-#                     PiDP-10 binaries carry) — needs sudo, run after every build
+#   make              build build/imp-panel-test and build/imp-panel-test2
+#   make links        put the symlinks in bin/ (the PiDP-10/11 tradition: bin/
+#                     holds links, the binaries stay where they build)
+#   make privileges   give the testers setuid and cap_sys_nice, the simulator
+#                     cap_sys_nice only — needs sudo, run after every build
 #   make clean
 #
 # The test program needs no root when the user is in group 'gpio': the pinctrl
@@ -17,8 +19,8 @@ CFLAGS  ?= -O2 -Wall -Wextra -std=gnu11
 CFLAGS  += -Isrc/pinctrl -Isrc/panel
 LDLIBS  += -lpthread
 
-BIN   = bin/imp-panel-test
-BIN2  = bin/imp-panel-test2
+BIN   = build/imp-panel-test
+BIN2  = build/imp-panel-test2
 
 # Vendored pinctrl library (see src/pinctrl/README.md). The per-SoC backends are
 # all compiled in; gpiolib picks one at runtime from the device tree.
@@ -44,12 +46,26 @@ HDR   = src/panel/panel.h src/panel/board_imp.h src/pinctrl/gpiolib.h \
 all: $(BIN) $(BIN2)
 
 $(BIN): $(SRC) $(HDR)
-	@mkdir -p bin
+	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
 
 $(BIN2): $(SRC2) $(HDR)
-	@mkdir -p bin
+	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(SRC2) $(LDLIBS)
+
+# bin/ is links only: one place to look, one place to put in PATH, no stale
+# copies of binaries left behind by a rebuild.
+links:
+	@mkdir -p bin
+	@for pair in \
+	    "imp-panel-test:build/imp-panel-test" \
+	    "imp-panel-test2:build/imp-panel-test2" \
+	    "imp:src/open-simh/BIN/h316"; do \
+		name=$${pair%%:*}; target=$${pair#*:}; \
+		[ -e "$$target" ] || continue; \
+		rm -f bin/$$name; ln -s "../$$target" bin/$$name; \
+		printf '  bin/%s -> ../%s\n' "$$name" "$$target"; \
+	done
 
 # --- privileges ------------------------------------------------------------
 #
@@ -83,6 +99,6 @@ privileges: $(BIN) $(BIN2)
 
 clean:
 	rm -f $(BIN) $(BIN2)
-	rmdir bin 2>/dev/null || true
+	rmdir build 2>/dev/null || true
 
-.PHONY: all clean privileges
+.PHONY: all clean privileges links

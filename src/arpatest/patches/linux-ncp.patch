@@ -1,0 +1,2131 @@
+From 2cf13caf22291d84993cd6134060df5c1133e452 Mon Sep 17 00:00:00 2001
+From: aap <aap@papnet.eu>
+Date: Sat, 28 Nov 2026 16:43:04 +0100
+Subject: [PATCH] NCP fixes for TENEX; FTP client, mail server, simplex
+ connections.
+
+Tested against BBN TENEX 1.34 and SRI-AIC TENEX 1.33 (FTPSRV 1.43,
+NETSER, SNDMSG) on emulated KA10s behind the original IMP program on
+Open SIMH's H316.
+
+ncpd:
+- Messages from the IMP get their own buffer: answers (ERR, CLS, RRP)
+  were made in the buffer the incoming control message was still being
+  parsed from, so every command after the first answered one was garbage.
+- Simplex connections (WIRE_SIMPLEX): wait for an RFC from a host to a
+  given local socket, as FTP's data connection needs; WIRE_SOCKETS tells
+  an application the sockets of a connection.
+- Socket groups and links are allocated per connection instead of the
+  fixed socket 1002 and links 42-49; incoming data is looked up by the
+  receive link, ALL/GVB/RET/INR by the send link.
+- Allocation is topped up to what the reader asks for, not added to.
+- Buffers for full-size messages (about 1000 octets); sends cut at 960.
+- Byte sizes other than 8: received data as one bit stream, sends in
+  whole bytes (36-bit FTP image transfers).
+- RAR, RAS, RAP, NXR, NXS understood (TENEX sends them to "new
+  protocol" hosts).
+- Open replies go to the application that opened; RST or a dead host
+  fails waiting opens, reads, writes and closes; closes only close
+  halves that are open; reads/writes/closes on remotely closed
+  connections answer at once.
+- NOPs again when the IMP comes up; incomplete transmissions count as
+  RFNMs; RFC timeout 30 s, CLS timeout 10 s; server ICP gets a socket
+  group of its own; send_socket octet shifts; listen reply addressed to
+  the listener; NCP unset is an error, not a crash.
+- Received data is logged in octal.
+
+libncp: client sockets next to $NCP instead of /tmp; ncp_simplex,
+ncp_sockets.
+
+apps:
+- ncp-ftp: user FTP of RFC 354/542 (old reply codes, server-opened data
+  connections U+4/U+5, TYPE/BYTE, MAIL).
+- ncp-mailsrv: FTP MAIL command server on socket 3.
+- ncp-telnet: RETURN sent as CR LF; options answered (DO TIMING-MARK
+  with WILL, others refused); stdout flushed before forking.
+- ncp-echo: byte size variable fixed; read length within one octet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .gitignore     |   2 +
+ apps/Makefile  |   8 +-
+ apps/echo.c    |   4 +-
+ apps/ftp.c     | 536 +++++++++++++++++++++++++++++++++++++++++++++
+ apps/mailsrv.c | 175 +++++++++++++++
+ apps/telnet.c  |  55 ++++-
+ src/imp.c      |   2 +-
+ src/libncp.c   |  64 +++++-
+ src/ncp.c      | 582 ++++++++++++++++++++++++++++++++++++++++++++-----
+ src/ncp.h      |   5 +
+ src/wire.h     |   6 +
+ 11 files changed, 1363 insertions(+), 76 deletions(-)
+ create mode 100644 apps/ftp.c
+ create mode 100644 apps/mailsrv.c
+
+diff --git a/.gitignore b/.gitignore
+index 9e384ac..b496ae4 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -6,7 +6,9 @@ apps/ncp-echo
+ apps/ncp-discard
+ apps/ncp-finger
+ apps/ncp-finser
++apps/ncp-ftp
+ apps/ncp-gateway
++apps/ncp-mailsrv
+ apps/ncp-ping
+ apps/ncp-telnet
+ test/*.log
+diff --git a/apps/Makefile b/apps/Makefile
+index 39847d5..2efc2b0 100644
+--- a/apps/Makefile
++++ b/apps/Makefile
+@@ -4,7 +4,7 @@ NCP=-L../src -lncp
+ LIBNCP=../src/libncp.a
+ PREFIX=ncp-
+ 
+-APPS=discard echo finger finser gateway ping telnet
++APPS=discard echo finger finser ftp gateway mailsrv ping telnet
+ PROGS=$(foreach i,$(APPS),$(PREFIX)$(i))
+ 
+ all: $(PROGS)
+@@ -21,6 +21,12 @@ $(PREFIX)finger: finger.o $(LIBNCP)
+ $(PREFIX)finser: finser.o $(LIBNCP)
+ 	$(CC) -o $@ $< $(NCP)
+ 
++$(PREFIX)ftp: ftp.o $(LIBNCP)
++	$(CC) -o $@ $< $(NCP)
++
++$(PREFIX)mailsrv: mailsrv.o $(LIBNCP)
++	$(CC) -o $@ $< $(NCP)
++
+ $(PREFIX)gateway: gateway.o inet.o $(LIBNCP)
+ 	$(CC) -o $@ gateway.o inet.o $(NCP)
+ 
+diff --git a/apps/echo.c b/apps/echo.c
+index 1428da0..d2a5a62 100644
+--- a/apps/echo.c
++++ b/apps/echo.c
+@@ -14,7 +14,7 @@ static void echo_client (int host, int sock)
+   char buffer[1000], *ptr;
+   ssize_t size;
+ 
+-  size = 8;
++  byte_size = 8;
+   switch (ncp_open (host, sock, &byte_size, &connection)) {
+   case 0:
+     break;
+@@ -41,7 +41,7 @@ static void echo_client (int host, int sock)
+         goto end;
+     }
+ 
+-    n = sizeof buffer;
++    n = 250; // The length of a read is one octet on the wire.
+     if (ncp_read (connection, buffer, &n) == -1)
+       fprintf (stderr, "NCP read error.\n");
+     if (n <= 0)
+diff --git a/apps/ftp.c b/apps/ftp.c
+new file mode 100644
+index 0000000..9402600
+--- /dev/null
++++ b/apps/ftp.c
+@@ -0,0 +1,536 @@
++/* FTP user for the NCP: the File Transfer Protocol of RFC 354 and
++   RFC 542, as the TENEX FTP server (FTPSRV 1.43, 1975) and its peers
++   speak it.
++
++   The control connection is a Telnet connection made by ICP to the
++   server's socket 3.  The server opens each data connection itself: from
++   its socket S+2 or S+3 (it tells S+n with a "255 SOCK n" reply) to the
++   user's U+5 (the user sends, STOR) or U+4 (the user receives, RETR,
++   LIST), U being the user's ICP socket; byte size 8, unless BYTE says
++   otherwise.  A transfer in stream mode ends when the sender closes the
++   connection.  Replies are three digits and a text: 0xx and 1xx are
++   comments, 2xx success (250 a transfer starts, 252 it is completed, 255
++   the server's socket), 3xx more is needed (330 password, 331 account,
++   350 mail text), 4xx failure, 5xx a bad command.
++
++   Commands are read from standard input, one per line:
++     user NAME, pass PASSWORD, acct ACCOUNT, login NAME PASSWORD [ACCOUNT]
++     get REMOTE [LOCAL], put LOCAL [REMOTE], append LOCAL REMOTE
++     dir [NAME] (LIST), ls [NAME] (NLST), delete NAME, rename OLD NEW,
++     cwd DIRECTORY, type a|i|l, byte 8|32|36, mail USER (the text follows
++     on the next lines, ended by a line with only a "."), quote COMMAND,
++     help, bye (or quit, or end of input).
++   Text (type a) goes as NVT ASCII: a line ends with CR LF on the net
++   and with LF in the local file.  Other types and byte sizes are kept
++   as they come off the net: with byte 36, 9 octets for two words.  */
++
++#include <stdio.h>
++#include <errno.h>
++#include <stdlib.h>
++#include <unistd.h>
++#include <string.h>
++#include <signal.h>
++#include <ctype.h>
++#include <getopt.h>
++#include "ncp.h"
++
++#define FTP_SOCKET 3
++
++static int host;
++static int control;           // The Telnet connection.
++static unsigned user_socket;  // U.
++static int verbose = 0;
++static int timeout = 300;     // Seconds for one reply or transfer.
++static int ascii = 1;         // TYPE A, else image or local.
++static int byte_size = 8;     // BYTE.
++static int failures = 0;
++
++static unsigned char inbuf[256];
++static int inlen = 0, inpos = 0;
++
++static void alarm_handler (int sig)
++{
++  fprintf (stderr, "ftp: timed out.\n");
++  exit (2);
++}
++
++static void arm (void)
++{
++  alarm (timeout);
++}
++
++/* Read one octet from the control connection, -1 at its end. */
++static int control_octet (void)
++{
++  if (inpos >= inlen) {
++    int n = 250;
++    if (ncp_read (control, inbuf, &n) == -1) {
++      fprintf (stderr, "ftp: NCP read error.\n");
++      exit (1);
++    }
++    if (n == 0)
++      return -1;
++    inlen = n;
++    inpos = 0;
++  }
++  return inbuf[inpos++];
++}
++
++/* A line from the server, without its CR LF; NUL and Telnet commands
++   (IAC and the octet after it) are left out.  0 at the end. */
++static int control_line (char *line, int size)
++{
++  int c, n = 0;
++  for (;;) {
++    c = control_octet ();
++    if (c == -1)
++      return n > 0;
++    if (c == 0377) {
++      control_octet ();
++      continue;
++    }
++    if (c == 0 || c == 015)
++      continue;
++    if (c == 012)
++      break;
++    if (n < size - 1)
++      line[n++] = c;
++  }
++  line[n] = 0;
++  return 1;
++}
++
++static int reply_code (const char *line)
++{
++  if (isdigit ((unsigned char)line[0]) && isdigit ((unsigned char)line[1])
++      && isdigit ((unsigned char)line[2])
++      && (line[3] == ' ' || line[3] == 0))
++    return (line[0] - '0') * 100 + (line[1] - '0') * 10 + (line[2] - '0');
++  return -1;
++}
++
++/* Read replies up to one that ends the command or starts a transfer:
++   2xx (but not 255), 3xx, 4xx, 5xx, 9xx.  The others are comments; a
++   text line without a code continues the reply before it. */
++static int get_reply (void)
++{
++  char line[1000];
++  int code;
++  arm ();
++  for (;;) {
++    if (!control_line (line, sizeof line)) {
++      printf ("ftp: the server closed the connection.\n");
++      fflush (stdout);
++      return -1;
++    }
++    printf ("< %s\n", line);
++    fflush (stdout);
++    code = reply_code (line);
++    if (code < 200 || code == 255)
++      continue;
++    alarm (0);
++    return code;
++  }
++}
++
++static void control_write (const char *data, int length)
++{
++  int n;
++  while (length > 0) {
++    n = length;
++    if (ncp_write (control, (void *)data, &n) == -1 || n == 0) {
++      fprintf (stderr, "ftp: NCP write error.\n");
++      exit (1);
++    }
++    data += n;
++    length -= n;
++  }
++}
++
++static void command (const char *cmd, const char *arg)
++{
++  char line[1000];
++  snprintf (line, sizeof line - 2, "%s%s%s", cmd,
++            arg != NULL && *arg ? " " : "", arg != NULL ? arg : "");
++  if (strcmp (cmd, "PASS") == 0)
++    printf ("> PASS ....\n");
++  else
++    printf ("> %s\n", line);
++  fflush (stdout);
++  strcat (line, "\r\n");
++  control_write (line, strlen (line));
++}
++
++/* A command with a plain answer.  True if it was a success. */
++static int simple (const char *cmd, const char *arg)
++{
++  int code;
++  command (cmd, arg);
++  code = get_reply ();
++  return code >= 200 && code < 400;
++}
++
++/* Wait for the data connection the server is going to open. */
++static int data_connection (int send)
++{
++  int connection;
++  if (ncp_simplex (host, user_socket + (send ? 5 : 4), 0, byte_size,
++                   &connection) == -1) {
++    fprintf (stderr, "ftp: NCP simplex error.\n");
++    exit (1);
++  }
++  return connection;
++}
++
++/* Receive into file f until the server closes.  Returns octets. */
++static long receive (int connection, FILE *f)
++{
++  unsigned char data[256];
++  int n, i, cr = 0;
++  long total = 0;
++  for (;;) {
++    arm ();
++    n = 250;
++    if (ncp_read (connection, data, &n) == -1) {
++      fprintf (stderr, "ftp: NCP read error.\n");
++      exit (1);
++    }
++    if (n == 0)
++      break;
++    total += n;
++    if (!ascii || byte_size != 8) {
++      fwrite (data, 1, n, f);
++      continue;
++    }
++    for (i = 0; i < n; i++) {
++      if (cr && data[i] != 012)
++        putc (015, f);
++      cr = 0;
++      if (data[i] == 015)
++        cr = 1;
++      else if (data[i] != 0)
++        putc (data[i], f);
++    }
++  }
++  if (cr)
++    putc (015, f);
++  alarm (0);
++  fflush (f);
++  return total;
++}
++
++static void data_write (int connection, unsigned char *data, int length)
++{
++  int n;
++  while (length > 0) {
++    arm ();
++    n = length;
++    if (ncp_write (connection, data, &n) == -1) {
++      fprintf (stderr, "ftp: NCP write error.\n");
++      exit (1);
++    }
++    if (n == 0) {
++      fprintf (stderr, "ftp: data connection closed.\n");
++      return;
++    }
++    data += n;
++    length -= n;
++  }
++  alarm (0);
++}
++
++/* Send file f.  Returns octets from the file. */
++static long transmit (int connection, FILE *f)
++{
++  unsigned char in[200], out[420];
++  int n, i, m;
++  long total = 0;
++  static int last = 0;
++  /* 198 octets: whole bytes of 8, 32 and 36 bits (9 octets, two words). */
++  while ((n = fread (in, 1, ascii && byte_size == 8 ? sizeof in : 198, f)) > 0) {
++    total += n;
++    if (!ascii || byte_size != 8) {
++      data_write (connection, in, n);
++      continue;
++    }
++    for (i = m = 0; i < n; i++) {
++      if (in[i] == 012 && last != 015)
++        out[m++] = 015;
++      out[m++] = in[i];
++      last = in[i];
++    }
++    data_write (connection, out, m);
++  }
++  last = 0;
++  return total;
++}
++
++/* RETR, LIST, NLST into a file; STOR, APPE from one. */
++static void transfer (const char *cmd, const char *arg, const char *local,
++                      int send)
++{
++  FILE *f;
++  int connection, code;
++  long n;
++
++  if (send) {
++    f = fopen (local, "rb");
++    if (f == NULL) {
++      printf ("ftp: %s: %s\n", local, strerror (errno));
++      failures++;
++      return;
++    }
++  } else if (local == NULL)
++    f = stdout;
++  else {
++    f = fopen (local, "wb");
++    if (f == NULL) {
++      printf ("ftp: %s: %s\n", local, strerror (errno));
++      failures++;
++      return;
++    }
++  }
++
++  connection = data_connection (send);
++  command (cmd, arg);
++  code = get_reply ();
++  if (code != 250) {
++    ncp_close (connection);
++    if (f != stdout)
++      fclose (f);
++    failures++;
++    return;
++  }
++  if (send)
++    n = transmit (connection, f);
++  else
++    n = receive (connection, f);
++  ncp_close (connection);
++  if (f != stdout)
++    fclose (f);
++  code = get_reply ();
++  if (code >= 200 && code < 300)
++    printf ("ftp: %ld octets %s.\n", n, send ? "sent" : "received");
++  else
++    failures++;
++  fflush (stdout);
++}
++
++/* MAIL: the text from standard input, up to a line with only ".". */
++static void mail (const char *user)
++{
++  char line[1000];
++  int code, n;
++  command ("MAIL", user);
++  code = get_reply ();
++  if (code != 350) {
++    failures++;
++    while (fgets (line, sizeof line, stdin) != NULL)
++      if (strcmp (line, ".\n") == 0)
++        break;
++    return;
++  }
++  for (;;) {
++    if (fgets (line, sizeof line - 2, stdin) == NULL)
++      strcpy (line, ".\n");
++    n = strlen (line);
++    if (n > 0 && line[n - 1] == '\n')
++      line[--n] = 0;
++    strcat (line, "\r\n");
++    control_write (line, strlen (line));
++    if (strcmp (line, ".\r\n") == 0)
++      break;
++  }
++  code = get_reply ();
++  if (code < 200 || code >= 300)
++    failures++;
++}
++
++static void upcase (char *s)
++{
++  for (; *s; s++)
++    *s = toupper ((unsigned char)*s);
++}
++
++static void usage (const char *argv0)
++{
++  fprintf (stderr, "Usage: %s [-v] [-t seconds] host\n", argv0);
++  exit (1);
++}
++
++int main (int argc, char **argv)
++{
++  char line[1000], *word[4];
++  unsigned rl, rr, sl, sr;
++  int opt, size, n, code, tries;
++
++  while ((opt = getopt (argc, argv, "vt:")) != -1) {
++    switch (opt) {
++    case 'v': verbose = 1; break;
++    case 't': timeout = atoi (optarg); break;
++    default: usage (argv[0]);
++    }
++  }
++  if (optind != argc - 1)
++    usage (argv[0]);
++  host = atoi (argv[optind]);
++
++  if (ncp_init (NULL) == -1) {
++    fprintf (stderr, "NCP initialization error: %s.\n", strerror (errno));
++    if (errno == ECONNREFUSED)
++      fprintf (stderr, "Is the NCP server started?\n");
++    else if (errno == EFAULT)
++      fprintf (stderr, "Is the NCP environment variable set?\n");
++    exit (1);
++  }
++  signal (SIGALRM, alarm_handler);
++
++  printf ("FTP to host %03o.\n", host);
++  fflush (stdout);
++  /* Now and then (seen on System C, not understood) the server closes
++     the new Telnet connection without a greeting; the next try works. */
++  for (tries = 1; ; tries++) {
++    arm ();
++    size = 8;
++    switch (ncp_open (host, FTP_SOCKET, &size, &control)) {
++    case 0:
++      break;
++    case -2:
++      fprintf (stderr, "Open refused.\n");
++      exit (1);
++    default:
++      fprintf (stderr, "NCP open error.\n");
++      exit (1);
++    }
++    if (ncp_sockets (control, &rl, &rr, &sl, &sr) == -1) {
++      fprintf (stderr, "NCP sockets error.\n");
++      exit (1);
++    }
++    user_socket = rl - 2;
++    if (verbose)
++      printf ("ftp: Telnet connection %u:%u, %u:%u; data socket %u.\n",
++              rl, rr, sl, sr, user_socket + 4);
++    inlen = inpos = 0;
++    code = get_reply ();
++    if (code == 300)
++      break;
++    ncp_close (control);
++    if (code != -1 || tries == 3)
++      exit (1);
++    printf ("ftp: trying again.\n");
++    fflush (stdout);
++    sleep (5);
++  }
++
++  for (;;) {
++    if (isatty (0)) {
++      printf ("ftp> ");
++      fflush (stdout);
++    }
++    if (fgets (line, sizeof line, stdin) == NULL) {
++      if (isatty (0))
++        printf ("\n");
++      break;
++    }
++    n = strlen (line);
++    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
++      line[--n] = 0;
++    memset (word, 0, sizeof word);
++    {
++      char *p = line;
++      int k;
++      for (k = 0; k < 4; k++) {
++        while (*p == ' ' || *p == '\t')
++          p++;
++        if (*p == 0)
++          break;
++        word[k] = p;
++        if (k == 3 && strcmp (word[0], "quote") != 0)
++          break;
++        while (*p && *p != ' ' && *p != '\t')
++          p++;
++        if (*p)
++          *p++ = 0;
++        if (k == 0 && strcmp (word[0], "quote") == 0) {
++          while (*p == ' ' || *p == '\t')
++            p++;
++          word[1] = *p ? p : NULL;
++          break;
++        }
++      }
++    }
++    if (word[0] == NULL || word[0][0] == '#')
++      continue;
++
++    if (strcmp (word[0], "user") == 0 && word[1])
++      simple ("USER", word[1]);
++    else if (strcmp (word[0], "pass") == 0 && word[1])
++      simple ("PASS", word[1]);
++    else if (strcmp (word[0], "acct") == 0 && word[1])
++      simple ("ACCT", word[1]);
++    else if (strcmp (word[0], "login") == 0 && word[2]) {
++      command ("USER", word[1]);
++      code = get_reply ();
++      if (code == 330) {
++        command ("PASS", word[2]);
++        code = get_reply ();
++      }
++      if (code == 331 || (word[3] && code >= 200 && code < 300)) {
++        command ("ACCT", word[3] ? word[3] : "1");
++        code = get_reply ();
++      }
++      if (code < 200 || code >= 300)
++        failures++;
++    } else if (strcmp (word[0], "get") == 0 && word[1])
++      transfer ("RETR", word[1], word[2] ? word[2] : word[1], 0);
++    else if (strcmp (word[0], "put") == 0 && word[1])
++      transfer ("STOR", word[2] ? word[2] : word[1], word[1], 1);
++    else if (strcmp (word[0], "append") == 0 && word[2])
++      transfer ("APPE", word[2], word[1], 1);
++    else if (strcmp (word[0], "dir") == 0)
++      transfer ("LIST", word[1], NULL, 0);
++    else if (strcmp (word[0], "ls") == 0)
++      transfer ("NLST", word[1], NULL, 0);
++    else if (strcmp (word[0], "delete") == 0 && word[1]) {
++      if (!simple ("DELE", word[1]))
++        failures++;
++    } else if (strcmp (word[0], "rename") == 0 && word[2]) {
++      if (!simple ("RNFR", word[1]) || !simple ("RNTO", word[2]))
++        failures++;
++    } else if (strcmp (word[0], "cwd") == 0 && word[1]) {
++      if (!simple ("CWD", word[1]))
++        failures++;
++    } else if (strcmp (word[0], "type") == 0 && word[1]) {
++      upcase (word[1]);
++      if (simple ("TYPE", word[1]))
++        ascii = word[1][0] == 'A';
++      else
++        failures++;
++    } else if (strcmp (word[0], "byte") == 0 && word[1]) {
++      if (simple ("BYTE", word[1]))
++        byte_size = atoi (word[1]);
++      else
++        failures++;
++    } else if (strcmp (word[0], "mail") == 0 && word[1])
++      mail (word[1]);
++    else if (strcmp (word[0], "quote") == 0 && word[1]) {
++      command (word[1], NULL);
++      get_reply ();
++    } else if (strcmp (word[0], "help") == 0) {
++      command ("HELP", word[1]);
++      get_reply ();
++    } else if (strcmp (word[0], "bye") == 0 || strcmp (word[0], "quit") == 0)
++      break;
++    else {
++      printf ("ftp: what is \"%s\"?  user pass acct login get put append dir "
++              "ls delete rename cwd type byte mail quote help bye\n", word[0]);
++      failures++;
++    }
++    fflush (stdout);
++  }
++
++  command ("BYE", NULL);
++  get_reply ();
++  ncp_close (control);
++  return failures ? 1 : 0;
++}
+diff --git a/apps/mailsrv.c b/apps/mailsrv.c
+new file mode 100644
+index 0000000..9703690
+--- /dev/null
++++ b/apps/mailsrv.c
+@@ -0,0 +1,175 @@
++/* A mail server for the NCP: the MAIL command of the File Transfer
++   Protocol (RFC 385, RFC 542), as TENEX's SNDMSG and MAILER use it, on
++   socket 3.  It knows nothing else of FTP: no files, no data
++   connections.  Each message is appended to DIRECTORY/USER (mbox
++   format, a "From " line before each), USER in lower case.
++
++   Usage: ncp-mailsrv [-d directory] [-n hostname]
++
++   One connection at a time; it serves until it is killed.  */
++
++#include <stdio.h>
++#include <errno.h>
++#include <stdlib.h>
++#include <unistd.h>
++#include <string.h>
++#include <ctype.h>
++#include <time.h>
++#include <getopt.h>
++#include "ncp.h"
++
++#define FTP_SOCKET 3
++
++static int connection;
++static unsigned char inbuf[256];
++static int inlen, inpos;
++
++static int octet (void)
++{
++  if (inpos >= inlen) {
++    int n = 250;
++    if (ncp_read (connection, inbuf, &n) == -1 || n == 0)
++      return -1;
++    inlen = n;
++    inpos = 0;
++  }
++  return inbuf[inpos++];
++}
++
++/* A line without its CR LF; Telnet commands and NUL are left out. */
++static int get_line (char *line, int size)
++{
++  int c, n = 0;
++  for (;;) {
++    c = octet ();
++    if (c == -1)
++      return -1;
++    if (c == 0377) {
++      octet ();
++      continue;
++    }
++    if (c == 0 || c == 015)
++      continue;
++    if (c == 012)
++      break;
++    if (n < size - 1)
++      line[n++] = c;
++  }
++  line[n] = 0;
++  return n;
++}
++
++static void reply (const char *text)
++{
++  char line[1000];
++  int n, length;
++  snprintf (line, sizeof line, "%s\r\n", text);
++  fprintf (stderr, "> %s\n", text);
++  for (length = strlen (line), n = 0; length > 0; length -= n) {
++    n = length;
++    if (ncp_write (connection, line + strlen (line) - length, &n) == -1
++        || n == 0)
++      return;
++  }
++}
++
++static int mail (const char *dir, const char *user, int host, FILE **f)
++{
++  char path[1000], name[100];
++  time_t now = time (NULL);
++  int i;
++  for (i = 0; user[i] && i < sizeof name - 1; i++) {
++    if (!isalnum ((unsigned char)user[i]) && user[i] != '-' && user[i] != '.')
++      return -1;
++    name[i] = tolower ((unsigned char)user[i]);
++  }
++  name[i] = 0;
++  if (i == 0 || name[0] == '.')
++    return -1;
++  snprintf (path, sizeof path, "%s/%s", dir, name);
++  *f = fopen (path, "a");
++  if (*f == NULL)
++    return -1;
++  fprintf (*f, "From host-%03o %s", host, ctime (&now));
++  return 0;
++}
++
++static void serve (const char *dir, const char *me, int host)
++{
++  char line[1000], text[1100];
++  FILE *f;
++  int n;
++
++  snprintf (text, sizeof text, "300 %s mail server (linux-ncp), MAIL only.",
++            me);
++  reply (text);
++  while (get_line (line, sizeof line) >= 0) {
++    fprintf (stderr, "< %s\n", line);
++    for (n = 0; line[n] && line[n] != ' '; n++)
++      line[n] = toupper ((unsigned char)line[n]);
++    if (strncmp (line, "USER", 4) == 0)
++      reply ("330 User name accepted. Password, please.");
++    else if (strncmp (line, "PASS", 4) == 0)
++      reply ("230 Login completed.");
++    else if (strncmp (line, "ACCT", 4) == 0)
++      reply ("200 Account command accepted.");
++    else if (strncmp (line, "NOOP", 4) == 0)
++      reply ("200 NOOP command accepted.");
++    else if (strncmp (line, "BYE", 3) == 0) {
++      reply ("231 BYE command received.");
++      return;
++    } else if (strncmp (line, "MAIL ", 5) == 0) {
++      if (mail (dir, line + 5, host, &f) == -1) {
++        reply ("450 No such mailbox at this site.");
++        continue;
++      }
++      reply ("350 Type mail, ended by a line with only a \".\"");
++      while ((n = get_line (line, sizeof line)) >= 0) {
++        if (strcmp (line, ".") == 0)
++          break;
++        if (strncmp (line, "From ", 5) == 0)
++          fputc ('>', f);
++        fprintf (f, "%s\n", line[0] == '.' ? line + 1 : line);
++      }
++      fprintf (f, "\n");
++      fclose (f);
++      if (n < 0)
++        return;
++      reply ("256 Mail completed successfully.");
++    } else
++      reply ("502 Only MAIL here.");
++  }
++}
++
++int main (int argc, char **argv)
++{
++  const char *dir = ".", *me = "LINUX";
++  int opt, size, host;
++
++  while ((opt = getopt (argc, argv, "d:n:")) != -1) {
++    switch (opt) {
++    case 'd': dir = optarg; break;
++    case 'n': me = optarg; break;
++    default:
++      fprintf (stderr, "Usage: %s [-d directory] [-n hostname]\n", argv[0]);
++      exit (1);
++    }
++  }
++
++  if (ncp_init (NULL) == -1) {
++    fprintf (stderr, "NCP initialization error: %s.\n", strerror (errno));
++    exit (1);
++  }
++
++  for (;;) {
++    size = 8;
++    if (ncp_listen (FTP_SOCKET, &size, &host, &connection) == -1) {
++      fprintf (stderr, "NCP listen error.\n");
++      exit (1);
++    }
++    fprintf (stderr, "Connection from host %03o.\n", host);
++    inlen = inpos = 0;
++    serve (dir, me, host);
++    ncp_close (connection);
++  }
++}
+diff --git a/apps/telnet.c b/apps/telnet.c
+index 28ab34d..3642107 100644
+--- a/apps/telnet.c
++++ b/apps/telnet.c
+@@ -54,6 +54,7 @@
+ #define OEBCDIC       0242
+ 
+ static pid_t reader_pid = 0;
++static int crlf = 1; // Send the end of a line as CR LF.
+ static pid_t writer_pid = 0;
+ 
+ static const unsigned char old_client_options[] = {
+@@ -83,10 +84,40 @@ static const unsigned char bin_options[] = {
+   NUL
+ };
+ 
+-static void option (int fd)
++static int net_fd = -1; // To the writer, for answers to options.
++
++static void answer (unsigned char verb, unsigned char opt)
++{
++  unsigned char reply[3] = { IAC, verb, opt };
++  if (net_fd != -1)
++    write (net_fd, reply, 3);
++}
++
++/* Answer a request for an option the client does not have, so that the
++   server does not wait for it.  DO TIMING-MARK (TENEX sends it when the
++   user types control-C, and holds its output until the mark comes back)
++   is answered WILL, after everything before it has been shown. */
++static void negotiate (unsigned char verb, unsigned char opt)
++{
++  switch (verb) {
++  case DO:
++    if (opt == OPT_TIMING_MARK)
++      answer (WILL, opt);
++    else if (opt != OPT_SUPPRESS_GO_AHEAD)
++      answer (WONT, opt);
++    break;
++  case WILL:
++    if (opt != OPT_ECHO && opt != OPT_SUPPRESS_GO_AHEAD)
++      answer (DONT, opt);
++    break;
++  }
++}
++
++static void option (int fd, unsigned char verb)
+ {
+   unsigned char c;
+   read (fd, &c, 1);
++  negotiate (verb, c);
+   switch (c) {
+   case OPT_BINARY:
+     break;
+@@ -122,16 +153,16 @@ static void special (unsigned char c, int rfd, int wfd)
+     write (wfd, &c, 1);
+     return;
+   case DONT:
+-    option (rfd);
++    option (rfd, DONT);
+     return;
+   case DO:
+-    option (rfd);
++    option (rfd, DO);
+     return;
+   case WONT:
+-    option (rfd);
++    option (rfd, WONT);
+     return;
+   case WILL:
+-    option (rfd);
++    option (rfd, WILL);
+     return;
+   case SB:
+     return;
+@@ -325,6 +356,7 @@ static void telnet_client (int host, int sock,
+   size_t size;
+ 
+   printf ("TELNET to host %03o.\n", host);
++  fflush (stdout); // Not again from the children.
+ 
+   byte_size = 8;
+   switch (ncp_open (host, sock, &byte_size, &connection)) {
+@@ -341,6 +373,8 @@ static void telnet_client (int host, int sock,
+ 
+   reader_fd = reader (connection);
+   writer_fd = writer (connection);
++  if (process == process_new)
++    net_fd = writer_fd;
+ 
+   size = strlen ((const char *)options);
+   if (write (writer_fd, options, size) == -1) {
+@@ -361,13 +395,21 @@ static void telnet_client (int host, int sock,
+       break;
+ 
+     if (FD_ISSET (0, &rfds)) {
++      static unsigned char last;
+       unsigned char data;
+       if (read (0, &data, 1) <= 0)
+         goto end;
+       if (data == 035)
+         goto quit;
+-      if (write (writer_fd, &data, 1) <= 0)
++      if (crlf && (data == 015 || data == 012)) {
++        /* The Telnet end of line is CR LF; a server may take the
++           character after a CR as part of it (TENEX does). */
++        if (!(data == 012 && last == 015)
++            && write (writer_fd, "\r\n", 2) <= 0)
++          goto end;
++      } else if (write (writer_fd, &data, 1) <= 0)
+         goto end;
++      last = data;
+     }
+     if (FD_ISSET (reader_fd, &rfds)) {
+       unsigned char data;
+@@ -530,6 +572,7 @@ int main (int argc, char **argv)
+       if (process != NULL)
+         usage (argv[0], 1);
+       process = process_bin;
++      crlf = 0;
+       client_options = bin_options;
+       server_options = bin_options;
+       break;
+diff --git a/src/imp.c b/src/imp.c
+index 0dc770f..7b8bb0d 100644
+--- a/src/imp.c
++++ b/src/imp.c
+@@ -134,7 +134,7 @@ static void ready_nop (int flag)
+ 
+ void (*imp_imp_ready) (int flag) = ready_nop;
+ 
+-static uint8_t message[200];
++static uint8_t message[2048];
+ 
+ void imp_receive_message (uint8_t *data, int *length)
+ {
+diff --git a/src/libncp.c b/src/libncp.c
+index a3cdca1..1102197 100644
+--- a/src/libncp.c
++++ b/src/libncp.c
+@@ -33,14 +33,27 @@ static void quit (int x)
+ int ncp_init (const char *path)
+ {
+   struct sockaddr_un server;
++  const char *slash;
++  int dirlen;
++
++  if (path == NULL)
++    path = getenv ("NCP");
++  errno = EFAULT;
++  if (path == NULL)
++    return -1;
+ 
+   fd = socket (AF_UNIX, SOCK_DGRAM, 0);
+   if (fd == -1)
+     return -1;
+   memset (&addr, 0, sizeof addr);
+   addr.sun_family = AF_UNIX;
++  /* The client's socket goes next to the server's, so that several NCPs
++     on one machine (each with its own directory) do not meet. */
++  slash = strrchr (path, '/');
++  dirlen = slash == NULL ? 1 : (int)(slash - path);
+   snprintf (addr.sun_path, sizeof addr.sun_path - 1,
+-            "/tmp/client.%u", getpid ());
++            "%.*s/client.%u", dirlen, slash == NULL ? "." : path,
++            (unsigned)getpid ());
+   unlink (addr.sun_path);
+   if (bind (fd, (struct sockaddr *)&addr, sizeof addr) == -1)
+     return -1;
+@@ -51,11 +64,6 @@ int ncp_init (const char *path)
+ 
+   memset (&server, 0, sizeof server);
+   server.sun_family = AF_UNIX;
+-  if (path == NULL)
+-    path = getenv ("NCP");
+-  errno = EFAULT;
+-  if (path == NULL)
+-    return -1;
+   strncpy (server.sun_path, path, sizeof server.sun_path - 1);
+   if (connect (fd, (struct sockaddr *) &server, sizeof server) == -1)
+     return -1;
+@@ -208,3 +216,47 @@ int ncp_close (int connection)
+     return -1;
+   return 0;
+ }
++
++/* Wait for a simplex connection that the other host opens: from host to
++   local socket lsock (even: receive, odd: send), from remote socket rsock
++   (0: any), byte size (for sending).  Returns at once with the connection;
++   ncp_read and ncp_write wait until it is there. */
++int ncp_simplex (int host, unsigned lsock, unsigned rsock, int size,
++                 int *connection)
++{
++  type (WIRE_SIMPLEX);
++  add (host);
++  add (lsock >> 24);
++  add (lsock >> 16);
++  add (lsock >> 8);
++  add (lsock);
++  add (rsock >> 24);
++  add (rsock >> 16);
++  add (rsock >> 8);
++  add (rsock);
++  add (size);
++  if (transact () == -1)
++    return -1;
++  if (message[2] != 0)
++    return -1;
++  *connection = message[1];
++  return 0;
++}
++
++/* The local and remote sockets of a connection's receive and send
++   halves. */
++int ncp_sockets (int connection, unsigned *rcv_local, unsigned *rcv_remote,
++                 unsigned *snd_local, unsigned *snd_remote)
++{
++  type (WIRE_SOCKETS);
++  add (connection);
++  if (transact () == -1)
++    return -1;
++  if (message[1] != connection)
++    return -1;
++  *rcv_local = u32 (message + 2);
++  *rcv_remote = u32 (message + 6);
++  *snd_local = u32 (message + 10);
++  *snd_remote = u32 (message + 14);
++  return 0;
++}
+diff --git a/src/ncp.c b/src/ncp.c
+index d9a55f9..d1c66df 100644
+--- a/src/ncp.c
++++ b/src/ncp.c
+@@ -19,8 +19,8 @@
+ #define RRP_TIMEOUT    20
+ #define ERP_TIMEOUT    20
+ #define ALL_TIMEOUT    60
+-#define RFC_TIMEOUT     3
+-#define CLS_TIMEOUT     3
++#define RFC_TIMEOUT    30
++#define CLS_TIMEOUT    10
+ 
+ #define IMP_REGULAR       0
+ #define IMP_LEADER_ERROR  1
+@@ -53,7 +53,12 @@
+ #define NCP_ERR     11
+ #define NCP_RST     12
+ #define NCP_RRP     13
+-#define NCP_MAX     NCP_RRP
++#define NCP_RAR     14
++#define NCP_RAS     15
++#define NCP_RAP     16
++#define NCP_NXR     17
++#define NCP_NXS     18
++#define NCP_MAX     NCP_NXS
+ 
+ #define ERR_UNDEFINED   0 //Undefined.
+ #define ERR_OPCODE      1 //Illegal opcode.
+@@ -76,6 +81,8 @@
+ #define CONN_READ          004000
+ #define CONN_WRITE         010000
+ #define CONN_CLOSE         020000
++#define CONN_SIMPLEX       040000  // One simplex connection, no ICP.
++#define CONN_DEAD          0100000 // Closed by the remote, not yet by the app.
+ #define CONN_APPS          (CONN_LISTEN | CONN_OPEN | CONN_READ \
+                             | CONN_WRITE |  CONN_CLOSE)
+ 
+@@ -89,6 +96,7 @@
+ static void send_socket (int i);
+ static void just_drop (int i);
+ static void reply_read (uint8_t connection, uint8_t *data, int n);
++static int flush_carry (int i);
+ static void reply_write (uint8_t connection, uint16_t length);
+ static void send_rts (int i);
+ static void send_str (int i);
+@@ -133,6 +141,10 @@ struct
+   uint8_t buffer[1024];
+   uint8_t *ptr;
+   int length, remaining;
++  int rcv_msgs, rcv_bits;  // Allocation given to the sender, not yet used.
++  int read_octets;         // Pending application read.
++  unsigned carry;          // Bits of a byte size other than 8 that do
++  int carry_bits;          // not fill an octet yet.
+ } connection[CONNECTIONS];
+ 
+ struct
+@@ -168,11 +180,17 @@ static const char *type_name[] =
+   "ERP", // 10
+   "ERR", // 11
+   "RST", // 12
+-  "RRP"  // 13
++  "RRP", // 13
++  "RAR", // 14
++  "RAS", // 15
++  "RAP", // 16
++  "NXR", // 17
++  "NXS"  // 18
+ };
+ 
+-static uint8_t packet[200];
+-static uint8_t app[200];
++static uint8_t packet[2048];    // Messages to the IMP are made here.
++static uint8_t received[2048];  // Messages from the IMP.
++static uint8_t app[1100];
+ 
+ static void when_rrp (int i, void (*cb) (int), void (*to) (int))
+ {
+@@ -234,6 +252,70 @@ static int find_link (int host, int link)
+   return -1;
+ }
+ 
++// The receive link of a connection, chosen by us; data from the host.
++static int find_rcv_link (int host, int link)
++{
++  int i;
++  for (i = 0; i < CONNECTIONS; i++) {
++    if (connection[i].host == host && connection[i].rcv.link == link)
++      return i;
++  }
++  return -1;
++}
++
++// The send link of a connection, chosen by the host; ALL etc. from it.
++static int find_snd_link (int host, int link)
++{
++  int i;
++  for (i = 0; i < CONNECTIONS; i++) {
++    if (connection[i].host == host && connection[i].snd.link == link)
++      return i;
++  }
++  return -1;
++}
++
++// A free receive link for a new connection to host.
++static int alloc_link (int host)
++{
++  static int next = LINK_MIN;
++  int i, link;
++  for (i = LINK_MIN; i <= LINK_MAX; i++) {
++    link = next++;
++    if (next > LINK_MAX)
++      next = LINK_MIN;
++    if (find_rcv_link (host, link) == -1)
++      return link;
++  }
++  fprintf (stderr, "NCP: No free link to host %03o.\n", host);
++  return LINK_MAX;
++}
++
++// A free socket group for a new ICP to host: U (even, receive), U+2 and
++// U+3 for the connection, U+4 and U+5 for a data connection (FTP).
++static uint32_t alloc_sockets (int host)
++{
++  static uint32_t next = 01000;
++  uint32_t s;
++  int i, j;
++  for (j = 0; j < 1000; j++) {
++    s = next + 2;
++    next += 010;
++    if (next >= 0100000)
++      next = 01000;
++    for (i = 0; i < CONNECTIONS; i++) {
++      if (connection[i].host != host)
++        continue;
++      if (connection[i].rcv.lsock >= s && connection[i].rcv.lsock <= s + 5)
++        break;
++      if (connection[i].snd.lsock >= s && connection[i].snd.lsock <= s + 5)
++        break;
++    }
++    if (i == CONNECTIONS)
++      return s;
++  }
++  return s;
++}
++
+ static int find_sockets (int host, uint32_t lsock, uint32_t rsock)
+ {
+   int i;
+@@ -288,7 +370,11 @@ static void destroy (int i)
+   connection[i].rcv.lsock = connection[i].rcv.rsock =
+     connection[i].snd.lsock = connection[i].snd.rsock = 0;
+   connection[i].flags = 0;
++  connection[i].client.len = 0;
+   connection[i].all_msgs = connection[i].all_bits = 0;
++  connection[i].rcv_msgs = connection[i].rcv_bits = 0;
++  connection[i].read_octets = 0;
++  connection[i].carry = connection[i].carry_bits = 0;
+   connection[i].rrp_callback = NULL;
+   connection[i].rrp_timeout = NULL;
+   connection[i].rfnm_callback = NULL;
+@@ -493,6 +579,20 @@ void ncp_rrp (uint8_t destination)
+   send_ncp (destination, 8, 1, NCP_RRP);
+ }
+ 
++// Reset allocation by receiver.
++void ncp_rar (uint8_t destination, uint8_t link)
++{
++  packet[22] = link;
++  send_ncp (destination, 8, 2, NCP_RAR);
++}
++
++// Reset allocation by sender.
++void ncp_ras (uint8_t destination, uint8_t link)
++{
++  packet[22] = link;
++  send_ncp (destination, 8, 2, NCP_RAS);
++}
++
+ // No operation.
+ void ncp_nop (uint8_t destination)
+ {
+@@ -509,6 +609,47 @@ void ncp_err (uint8_t destination, uint8_t code, void *data, int length)
+   send_ncp (destination, 8, 12, NCP_ERR);
+ }
+ 
++/* Give the sender allocation for the pending application read: one
++   message and as many bits as the read wants, minus what the sender
++   still has.  So it never sends more than the reader asked for. */
++static void allocate (int i)
++{
++  int msgs = 0, bits = 0;
++  if (connection[i].rcv.size <= 0 || connection[i].rcv.link == -1)
++    return; // Not connected yet (simplex), or closed.
++  if (connection[i].rcv_msgs < 1)
++    msgs = 1 - connection[i].rcv_msgs;
++  if (8 * connection[i].read_octets > connection[i].rcv_bits)
++    bits = 8 * connection[i].read_octets - connection[i].rcv_bits;
++  if (msgs == 0 && bits == 0)
++    return;
++  connection[i].rcv_msgs += msgs;
++  connection[i].rcv_bits += bits;
++  ncp_all (connection[i].host, connection[i].rcv.link, msgs, bits);
++}
++
++/* A simplex connection the application waits for: an STR (rcv) or RTS
++   (snd) from host to local socket lsock, from rsock or (0) any. */
++static int find_simplex (int host, uint32_t lsock, uint32_t rsock, int snd)
++{
++  int i;
++  for (i = 0; i < CONNECTIONS; i++) {
++    if ((connection[i].flags & (CONN_SIMPLEX|CONN_DEAD)) != CONN_SIMPLEX)
++      continue;
++    if (connection[i].host != host)
++      continue;
++    if (!snd && connection[i].rcv.lsock == lsock
++        && (connection[i].rcv.rsock == 0 || connection[i].rcv.rsock == rsock)
++        && (connection[i].flags & CONN_GOT_STR) == 0)
++      return i;
++    if (snd && connection[i].snd.lsock == lsock
++        && (connection[i].snd.rsock == 0 || connection[i].snd.rsock == rsock)
++        && (connection[i].flags & CONN_GOT_RTS) == 0)
++      return i;
++  }
++  return -1;
++}
++
+ static int process_nop (uint8_t source, uint8_t *data)
+ {
+   return 0;
+@@ -525,8 +666,18 @@ static void check_all (int i)
+   if (connection[i].all_bits < 8)
+     return;
+   length = connection[i].remaining;
++  if (length > 960)
++    length = 960;
+   if (8 * length > connection[i].all_bits)
+     length = connection[i].all_bits / 8;
++  if (connection[i].snd.size != 8) {
++    /* Whole bytes only: for 36 bits, two words in 9 octets. */
++    int unit = connection[i].snd.size % 8 == 0 ? connection[i].snd.size / 8
++      : connection[i].snd.size == 36 ? 9 : 1;
++    length -= length % unit;
++    if (length == 0)
++      return;
++  }
+   count = 8 * length / connection[i].snd.size;
+   connection[i].ptr[-5] = 0;
+   connection[i].ptr[-4] = connection[i].snd.size;
+@@ -583,13 +734,22 @@ static uint32_t sock (uint8_t *data)
+   return x;
+ }
+ 
+-static void reply_open (uint8_t host, uint32_t socket, uint8_t i,
++/* The answer to the application that opened the connection in slot k
++   (its address is kept there; before, the answer went to whichever
++   application had asked something last). */
++static void reply_open (int k, uint8_t host, uint32_t socket, uint8_t i,
+                         uint8_t size, uint8_t e)
+ {
+   uint8_t reply[9];
++  struct sockaddr_un *to = &client;
++  socklen_t tolen = len;
+   fprintf (stderr, "NCP: Application open reply socket %u on host %03o: "
+            "connection %u, error %u.\n", socket, host, i, e);
+-  connection[i].flags &= ~CONN_OPEN;
++  connection[k].flags &= ~CONN_OPEN;
++  if (connection[k].client.len > 0) {
++    to = &connection[k].client.addr;
++    tolen = connection[k].client.len;
++  }
+   reply[0] = WIRE_OPEN+1;
+   reply[1] = host;
+   reply[2] = socket >> 24;
+@@ -599,9 +759,9 @@ static void reply_open (uint8_t host, uint32_t socket, uint8_t i,
+   reply[6] = i;
+   reply[7] = size;
+   reply[8] = e;
+-  if (sendto (fd, reply, sizeof reply, 0, (struct sockaddr *)&client, len) == -1)
++  if (sendto (fd, reply, sizeof reply, 0, (struct sockaddr *)to, tolen) == -1)
+     fprintf (stderr, "NCP: sendto %s error: %s.\n",
+-             client.sun_path, strerror (errno));
++             to->sun_path, strerror (errno));
+ }
+ 
+ static void reply_listen (uint8_t host, uint32_t socket, uint8_t i,
+@@ -619,9 +779,20 @@ static void reply_listen (uint8_t host, uint32_t socket, uint8_t i,
+   reply[5] = socket;
+   reply[6] = i;
+   reply[7] = size;
+-  if (sendto (fd, reply, sizeof reply, 0, (struct sockaddr *)&client, len) == -1)
+-    fprintf (stderr, "NCP: sendto %s error: %s.\n",
+-             client.sun_path, strerror (errno));
++  {
++    /* To the application that listens, not the last one that asked. */
++    int k = find_listen (socket);
++    struct sockaddr_un *to = &client;
++    socklen_t tolen = len;
++    if (k != -1 && listening[k].client.len > 0) {
++      to = &listening[k].client.addr;
++      tolen = listening[k].client.len;
++      listening[k].sock = 0; // One connection per listen request.
++    }
++    if (sendto (fd, reply, sizeof reply, 0, (struct sockaddr *)to, tolen) == -1)
++      fprintf (stderr, "NCP: sendto %s error: %s.\n",
++               to->sun_path, strerror (errno));
++  }
+ }
+ 
+ static void reply_close (uint8_t i)
+@@ -648,7 +819,7 @@ static void maybe_reply (int i)
+   } else if ((connection[i].flags & CONN_GOT_ALL) == CONN_GOT_ALL) {
+     fprintf (stderr, "NCP: Client got RTS, STR, and socket from server.\n");
+     connection[i].rfc_timeout = NULL;
+-    reply_open (connection[i].host, connection[i].listen, i,
++    reply_open (i, connection[i].host, connection[i].listen, i,
+                 connection[i].rcv.size, 0);
+   }
+ }
+@@ -666,7 +837,7 @@ static void cls_timeout (int i)
+ {
+   fprintf (stderr, "NCP: Timeout waiting for CLS, connection %d.\n", i);
+   if (connection[i].flags & CONN_OPEN)
+-    reply_open (connection[i].host, connection[i].listen, 0, 0, 255);
++    reply_open (i, connection[i].host, connection[i].listen, 0, 0, 255);
+   else if (connection[i].flags & CONN_READ)
+     reply_read (i, packet, 0);
+   else if (connection[i].flags & CONN_WRITE)
+@@ -714,13 +885,25 @@ static int process_rts (uint8_t source, uint8_t *data)
+     return 9;
+   }
+ 
++  if ((i = find_simplex (source, lsock, rsock, 1)) != -1) {
++    /* An application waits for this one: we send on it. */
++    connection[i].snd.rsock = rsock;
++    connection[i].snd.link = link;
++    connection[i].flags |= CONN_GOT_RTS | CONN_SENT_STR;
++    fprintf (stderr, "NCP: Simplex connection %d: RTS %u:%u link %u, "
++             "send STR size %u.\n", i, lsock, rsock, link,
++             connection[i].snd.size);
++    ncp_str (source, lsock, rsock, connection[i].snd.size);
++    return 9;
++  }
++
+   if ((i = find_listen (lsock)) != -1) {
+     /* A server is listening to this socket, and a client has sent the
+        RTS to initiate a new connection.  Reply with an STR for the
+        initial part of ICP, which is to send the server data
+        connection socket. */
+     uint8_t tmp[4];
+-    uint32_t s = 0200;
++    uint32_t s = alloc_sockets (source); // Our socket group: S, S+1.
+     int size = listening[i].size;
+     i = make_open (source, 0, 0, lsock, rsock);
+     fprintf (stderr, "NCP: Listening to %u: new connection %d, link %u.\n",
+@@ -748,7 +931,7 @@ static int process_rts (uint8_t source, uint8_t *data)
+                    s+1, connection[i].snd.rsock+2);
+     connection[j].flags |= CONN_LISTEN;
+     connection[j].snd.size = size;
+-    connection[j].rcv.link = 46;
++    connection[j].rcv.link = alloc_link (source);
+     connection[j].rcv.size = connection[j].snd.link = 0;
+     connection[j].listen = lsock;
+     fprintf (stderr, "NCP: New connection %d sockets %d:%d %d:%d link %d\n",
+@@ -793,9 +976,10 @@ static int process_rts (uint8_t source, uint8_t *data)
+       j = make_open (source, lsock-1, rsock+1, lsock, rsock);
+       connection[j].snd.size = connection[i].data_size;
+       connection[j].snd.link = link;
+-      connection[j].rcv.link = 49;
++      connection[j].rcv.link = alloc_link (source);
+       connection[j].flags |= CONN_OPEN | CONN_GOT_RTS;
+       connection[j].listen = connection[i].rcv.rsock;
++      connection[j].client = connection[i].client;
+       fprintf (stderr, "NCP: New connection %d sockets %d:%d %d:%d link %u\n",
+                j,
+                connection[j].rcv.lsock, connection[j].rcv.rsock,
+@@ -832,6 +1016,20 @@ static int process_str (uint8_t source, uint8_t *data)
+   fprintf (stderr, "NCP: Received STR sockets %u:%u size %u from %03o.\n",
+            rsock, lsock, size, source);
+ 
++  if ((i = find_simplex (source, lsock, rsock, 0)) != -1) {
++    /* An application waits for this one: we receive on it. */
++    connection[i].rcv.rsock = rsock;
++    connection[i].rcv.size = size;
++    connection[i].flags |= CONN_GOT_STR | CONN_SENT_RTS;
++    fprintf (stderr, "NCP: Simplex connection %d: STR %u:%u size %u, "
++             "send RTS link %u.\n", i, lsock, rsock, size,
++             connection[i].rcv.link);
++    ncp_rts (source, lsock, rsock, connection[i].rcv.link);
++    if (connection[i].flags & CONN_READ)
++      allocate (i);
++    return 9;
++  }
++
+   if ((i = find_rcv_sockets (source, lsock, rsock)) != -1) {
+     /* There already exists a connection for this socket pair. */
+     connection[i].rcv.size = size;
+@@ -871,10 +1069,11 @@ static int process_str (uint8_t source, uint8_t *data)
+     } else {
+       j = make_open (source, lsock, rsock, lsock+1, rsock-1);
+       connection[j].rcv.size = size;
+-      connection[j].rcv.link = 47;
++      connection[j].rcv.link = alloc_link (source);
+       connection[j].snd.size = connection[i].data_size;
+       connection[j].flags |= CONN_OPEN | CONN_GOT_STR;
+       connection[j].listen = connection[i].rcv.rsock;
++      connection[j].client = connection[i].client;
+       fprintf (stderr, "NCP: New connection %d sockets %d:%d %d:%d link %d\n",
+                j,
+                connection[j].rcv.lsock, connection[j].rcv.rsock,
+@@ -934,18 +1133,27 @@ static int process_cls (uint8_t source, uint8_t *data)
+ 
+   if (connection[i].flags & CONN_OPEN) {
+     fprintf (stderr, "NCP: Connection %u refused.\n", i);
+-    reply_open (source, rsock, 0, 0, 255);
++    reply_open (i, source, rsock, 0, 0, 255);
+   } else if (connection[i].flags & CONN_READ) {
+-    reply_read (i, packet, 0);
++    if (!flush_carry (i))
++      reply_read (i, packet, 0);
+   } else if (connection[i].flags & CONN_WRITE) {
+     reply_write (i, 0);
+   }
+ 
+   if (CONN_GOT_RCV_CLS(i, ==) && CONN_SENT_RCV_CLS(i, ==) &&
+       CONN_GOT_SND_CLS(i, ==) && CONN_SENT_SND_CLS(i, ==)) {
+-    if (connection[i].flags & CONN_CLOSE)
++    if (connection[i].flags & CONN_CLOSE) {
+       reply_close (i);
+-    destroy (i);
++      destroy (i);
++    } else if (connection[i].flags & CONN_SIMPLEX) {
++      /* Keep the slot for the application, which reads the end of
++         file and then closes. */
++      connection[i].flags |= CONN_DEAD;
++      connection[i].rcv.lsock = connection[i].rcv.rsock =
++        connection[i].snd.lsock = connection[i].snd.rsock = 0;
++    } else
++      destroy (i);
+   }
+ 
+   return 8;
+@@ -955,7 +1163,7 @@ static void just_drop (int i)
+ {
+   fprintf (stderr, "NCP: RFNM timeout, drop connection %d.\n", i);
+   if (connection[i].flags & CONN_OPEN)
+-    reply_open (connection[i].host, connection[i].listen, 0, 0, 255);
++    reply_open (i, connection[i].host, connection[i].listen, 0, 0, 255);
+   else if (connection[i].flags & CONN_READ)
+     reply_read (i, packet, 0);
+   else if (connection[i].flags & CONN_WRITE)
+@@ -1059,6 +1267,10 @@ static void send_socket (int i)
+     connection[i].buffer[6] << 24 |
+     connection[i].buffer[7] << 24 |
+     connection[i].buffer[8];
++  s = connection[i].buffer[5] << 24 |
++    connection[i].buffer[6] << 16 |
++    connection[i].buffer[7] << 8 |
++    connection[i].buffer[8];
+   fprintf (stderr, "NCP: Send socket %u for ICP.\n", s);
+   j = find_rcv_sockets (connection[i].host, s, connection[i].snd.rsock + 3);
+   when_rfnm (j, send_str_and_rts, rfnm_timeout);
+@@ -1075,9 +1287,10 @@ static int process_all (uint8_t source, uint8_t *data)
+ 
+   fprintf (stderr, "NCP: Received ALL from %03o, link %u, msgs %u, bits %u.\n",
+            source, link, msgs, bits);
+-  i = find_link (source, link);
++  i = find_snd_link (source, link);
+   if (i == -1) {
+-    ncp_err (source, ERR_SOCKET, data - 1, 10);
++    /* Often an ALL for a connection just closed: no ERR for that. */
++    fprintf (stderr, "NCP: No connection for link %u.\n", link);
+     return 7;
+   }
+   connection[i].all_msgs += msgs;
+@@ -1089,9 +1302,9 @@ static int process_all (uint8_t source, uint8_t *data)
+ static int process_gvb (uint8_t source, uint8_t *data)
+ {
+   int i;
+-  fprintf (stderr, "NCP: Received GBV from %03o, link %u.",
++  fprintf (stderr, "NCP: Received GBV from %03o, link %u.\n",
+            source, data[0]);
+-  i = find_link (source, data[0]);
++  i = find_snd_link (source, data[0]);
+   if (i == -1)
+     ncp_err (source, ERR_SOCKET, data - 1, 4);
+   return 3;
+@@ -1100,9 +1313,9 @@ static int process_gvb (uint8_t source, uint8_t *data)
+ static int process_ret (uint8_t source, uint8_t *data)
+ {
+   int i;
+-  fprintf (stderr, "NCP: Received RET from %03o, link %u.",
++  fprintf (stderr, "NCP: Received RET from %03o, link %u.\n",
+            source, data[0]);
+-  i = find_link (source, data[0]);
++  i = find_snd_link (source, data[0]);
+   if (i == -1)
+     ncp_err (source, ERR_SOCKET, data - 1, 8);
+   return 7;
+@@ -1111,9 +1324,9 @@ static int process_ret (uint8_t source, uint8_t *data)
+ static int process_inr (uint8_t source, uint8_t *data)
+ {
+   int i;
+-  fprintf (stderr, "NCP: Received INR from %03o, link %u.",
++  fprintf (stderr, "NCP: Received INR from %03o, link %u.\n",
+            source, data[0]);
+-  i = find_link (source, data[0]);
++  i = find_snd_link (source, data[0]);
+   if (i == -1)
+     ncp_err (source, ERR_SOCKET, data - 1, 2);
+   return 1;
+@@ -1122,9 +1335,9 @@ static int process_inr (uint8_t source, uint8_t *data)
+ static int process_ins (uint8_t source, uint8_t *data)
+ {
+   int i;
+-  fprintf (stderr, "NCP: Received INS from %03o, link %u.",
++  fprintf (stderr, "NCP: Received INS from %03o, link %u.\n",
+            source, data[0]);
+-  i = find_link (source, data[0]);
++  i = find_rcv_link (source, data[0]);
+   if (i == -1)
+     ncp_err (source, ERR_SOCKET, data - 1, 2);
+   return 1;
+@@ -1191,7 +1404,7 @@ static int process_err (uint8_t source, uint8_t *data)
+     if (i != -1) {
+       if ((rsock & 1) == 0)
+         rsock--;
+-      reply_open (source, rsock, 0, 0, 255);
++      reply_open (i, source, rsock, 0, 0, 255);
+       destroy (i);
+     }
+   }
+@@ -1199,6 +1412,51 @@ static int process_err (uint8_t source, uint8_t *data)
+   return 11;
+ }
+ 
++static int process_rar (uint8_t source, uint8_t *data)
++{
++  fprintf (stderr, "NCP: Received RAR from %03o, link %u.\n", source, data[0]);
++  return 1;
++}
++
++static int process_ras (uint8_t source, uint8_t *data)
++{
++  int i;
++  fprintf (stderr, "NCP: Received RAS from %03o, link %u.\n", source, data[0]);
++  i = find_rcv_link (source, data[0]);
++  if (i == -1)
++    return 1;
++  /* The sender has dropped its allocation: confirm, and give it anew. */
++  ncp_rar (source, data[0]);
++  connection[i].rcv_msgs = connection[i].rcv_bits = 0;
++  if (connection[i].flags & CONN_READ)
++    allocate (i);
++  return 1;
++}
++
++static int process_rap (uint8_t source, uint8_t *data)
++{
++  int i;
++  fprintf (stderr, "NCP: Received RAP from %03o, link %u.\n", source, data[0]);
++  i = find_snd_link (source, data[0]);
++  if (i == -1)
++    return 1;
++  connection[i].all_msgs = connection[i].all_bits = 0;
++  ncp_ras (source, data[0]);
++  return 1;
++}
++
++static int process_nxr (uint8_t source, uint8_t *data)
++{
++  fprintf (stderr, "NCP: Received NXR from %03o, link %u.\n", source, data[0]);
++  return 1;
++}
++
++static int process_nxs (uint8_t source, uint8_t *data)
++{
++  fprintf (stderr, "NCP: Received NXS from %03o, link %u.\n", source, data[0]);
++  return 1;
++}
++
+ static void reset (void)
+ {
+   int i;
+@@ -1209,13 +1467,29 @@ static void reset (void)
+   memset (hosts, 0, sizeof hosts);
+ }
+ 
++/* The host has reset or died: its connections are gone.  Tell the
++   applications waiting on them (before, an open, read or close in
++   progress waited for ever), and keep simplex slots until they close. */
+ static void reset_host (int host)
+ {
+   int i;
+   for (i = 0; i < CONNECTIONS; i++) {
+     if (connection[i].host != host)
+       continue;
+-    destroy (i);
++    if (connection[i].flags & CONN_OPEN)
++      reply_open (i, host, connection[i].listen, 0, 0, 255);
++    if (connection[i].flags & CONN_READ)
++      reply_read (i, packet, 0);
++    if (connection[i].flags & CONN_WRITE)
++      reply_write (i, 0);
++    if (connection[i].flags & CONN_CLOSE)
++      reply_close (i);
++    if ((connection[i].flags & (CONN_SIMPLEX|CONN_CLOSE)) == CONN_SIMPLEX) {
++      destroy (i);
++      connection[i].host = host;
++      connection[i].flags = CONN_SIMPLEX | CONN_DEAD;
++    } else
++      destroy (i);
+   }
+ }
+ 
+@@ -1257,7 +1531,12 @@ static int (*ncp_messages[]) (uint8_t source, uint8_t *data) =
+   process_erp,
+   process_err,
+   process_rst,
+-  process_rrp
++  process_rrp,
++  process_rar,
++  process_ras,
++  process_rap,
++  process_nxr,
++  process_nxs
+ };
+ 
+ static void process_ncp (uint8_t source, uint8_t *data, uint16_t count)
+@@ -1281,7 +1560,17 @@ static void reply_read (uint8_t i, uint8_t *data, int n)
+   static uint8_t reply[1000];
+   fprintf (stderr, "NCP: Application read reply connection %d, length %d.\n",
+            i, n);
++  if (n > 0) {
++    int k;
++    fprintf (stderr, "NCP: Data:");
++    for (k = 0; k < n && k < 24; k++)
++      fprintf (stderr, " %03o", data[k]);
++    fprintf (stderr, "%s\n", k < n ? " ..." : "");
++  }
+   connection[i].flags &= ~CONN_READ;
++  connection[i].read_octets = 0;
++  if (n > sizeof reply - 2)
++    n = sizeof reply - 2;
+   reply[0] = WIRE_READ+1;
+   reply[1] = i;
+   memcpy (reply + 2, data, n);
+@@ -1292,6 +1581,50 @@ static void reply_read (uint8_t i, uint8_t *data, int n)
+              connection[i].reader.addr.sun_path, strerror (errno));
+ }
+ 
++/* Data for the application.  Bytes of a size other than 8 go as one
++   stream of bits: what does not fill an octet waits for the next
++   message (36-bit words: 9 octets for two). */
++static void deliver (int i, uint8_t *data, int bits)
++{
++  static uint8_t out[1100];
++  int n = 0, k;
++  if (bits % 8 == 0 && connection[i].carry_bits == 0) {
++    n = bits / 8;
++    if (n > sizeof out)
++      n = sizeof out;
++    memcpy (out, data, n);
++  } else {
++    unsigned acc = connection[i].carry;
++    int nb = connection[i].carry_bits;
++    for (k = 0; k < bits && n < sizeof out; k++) {
++      acc = (acc << 1) | ((data[k >> 3] >> (7 - (k & 7))) & 1);
++      if (++nb == 8) {
++        out[n++] = acc;
++        acc = nb = 0;
++      }
++    }
++    connection[i].carry = acc;
++    connection[i].carry_bits = nb;
++  }
++  if (n == 0) {
++    allocate (i); // Nothing for the reader yet: an empty reply is the end.
++    return;
++  }
++  reply_read (i, out, n);
++}
++
++/* The last bits of a stream, padded to an octet. */
++static int flush_carry (int i)
++{
++  uint8_t octet;
++  if (connection[i].carry_bits == 0)
++    return 0;
++  octet = connection[i].carry << (8 - connection[i].carry_bits);
++  connection[i].carry = connection[i].carry_bits = 0;
++  reply_read (i, &octet, 1);
++  return 1;
++}
++
+ static void process_regular (uint8_t *packet, int length)
+ {
+   uint8_t source = packet[1];
+@@ -1306,7 +1639,7 @@ static void process_regular (uint8_t *packet, int length)
+   } else {
+     fprintf (stderr, "NCP: process regular from %03o link %u.\n",
+              source, link);
+-    i = find_link (source, link);
++    i = find_rcv_link (source, link);
+     if (i == -1) {
+       fprintf (stderr, "NCP: Link not connected.\n");
+       return;
+@@ -1320,6 +1653,13 @@ static void process_regular (uint8_t *packet, int length)
+       return;
+     }
+ 
++    connection[i].rcv_msgs--;
++    connection[i].rcv_bits -= size * count;
++    if (connection[i].rcv_msgs < 0)
++      connection[i].rcv_msgs = 0;
++    if (connection[i].rcv_bits < 0)
++      connection[i].rcv_bits = 0;
++
+     if (connection[i].flags & CONN_CLIENT) {
+       uint32_t s = sock (&packet[9]);
+       fprintf (stderr, "NCP: ICP link %u socket %u.\n", link, s);
+@@ -1335,11 +1675,12 @@ static void process_regular (uint8_t *packet, int length)
+                        connection[i].rcv.lsock+2, s+1,
+                        connection[i].rcv.lsock+3, s);
+         connection[j].snd.size = connection[i].data_size;
+-        connection[j].rcv.link = 45;
++        connection[j].rcv.link = alloc_link (source);
+         fprintf (stderr, "NCP: New connection %d.\n", j);
+         when_rfnm (j, send_str_and_rts, rfnm_timeout);
+       }
+       connection[j].listen = connection[i].rcv.rsock;
++      connection[j].client = connection[i].client; // The opener.
+       connection[j].flags |= CONN_GOT_SOCKET | CONN_OPEN;
+       check_rfnm (connection[j].host);
+       maybe_reply (j);
+@@ -1347,7 +1688,7 @@ static void process_regular (uint8_t *packet, int length)
+       return;
+     }
+ 
+-    reply_read (i, packet + 9, count);
++    deliver (i, packet + 9, size * count);
+   }
+ }
+ 
+@@ -1383,7 +1724,8 @@ static void process_rfnm (uint8_t *packet, int length)
+   uint8_t host = packet[1];
+   fprintf (stderr, "NCP: Ready for next message to host %03o link %u.\n",
+            host, packet[2]);
+-  hosts[host].outstanding_rfnm--;
++  if (hosts[host].outstanding_rfnm > 0)
++    hosts[host].outstanding_rfnm--;
+   check_rfnm (host);
+ }
+ 
+@@ -1411,6 +1753,7 @@ static void process_host_dead (uint8_t *packet, int length)
+   }
+ 
+   hosts[host].flags &= ~HOST_ALIVE;
++  hosts[host].outstanding_rfnm = 0;
+   reset_host(host);
+ }
+ 
+@@ -1433,6 +1776,10 @@ static void process_incomplete (uint8_t *packet, int length)
+   }
+   fprintf (stderr, "NCP: Incomplete transmission from %03o: %s.\n",
+            packet[1], reason);
++  /* It answers a message, like an RFNM. */
++  if (hosts[packet[1]].outstanding_rfnm > 0)
++    hosts[packet[1]].outstanding_rfnm--;
++  check_rfnm (packet[1]);
+ }
+ 
+ static void process_reset (uint8_t *packet, int length)
+@@ -1511,7 +1858,8 @@ static void ncp_imp_ready (int flag)
+ {
+   if (!imp_ready && flag) {
+     fprintf (stderr, "NCP: IMP going up.\n");
+-    //ncp_reset (0);
++    /* The IMP may have been restarted: tell it about us again. */
++    send_nops ();
+   } else if (imp_ready && !flag) {
+     fprintf (stderr, "NCP: IMP going down.\n");
+   }
+@@ -1538,7 +1886,7 @@ static void app_echo (void)
+ static void app_open_rfc_failed (int i)
+ {
+   fprintf (stderr, "NCP: Timed out completing RFC for connection %d.\n", i);
+-  reply_open (connection[i].host, connection[i].rcv.rsock, 0, 0, 255);
++  reply_open (i, connection[i].host, connection[i].rcv.rsock, 0, 0, 255);
+   when_rfnm (i, send_cls_rcv, just_drop);
+ }
+ 
+@@ -1554,7 +1902,7 @@ static void app_open_rts (int i)
+ static void app_open_fail (int i)
+ {
+   fprintf (stderr, "NCP: Timed out waiting for RRP.\n");
+-  reply_open (connection[i].host, connection[i].rcv.rsock, 0, 0, 255);
++  reply_open (i, connection[i].host, connection[i].rcv.rsock, 0, 0, 255);
+ }
+ 
+ static void app_open (void)
+@@ -1569,8 +1917,8 @@ static void app_open (void)
+            socket, size, host);
+ 
+   // Initiate a connection.
+-  i = make_open (host, 1002, socket, 0, 0);
+-  connection[i].rcv.link = 42; //Receive link.
++  i = make_open (host, alloc_sockets (host), socket, 0, 0);
++  connection[i].rcv.link = alloc_link (host); //Receive link.
+   connection[i].data_size = size; //Byte size for data connection.
+   connection[i].flags |= CONN_CLIENT | CONN_OPEN;
+   connection[i].listen = socket;
+@@ -1609,8 +1957,8 @@ static void app_listen (void)
+   }
+   listening[i].sock = socket;
+   listening[i].size = size;
+-  memcpy (&connection[i].client.addr, &client, len);
+-  connection[i].client.len = len;
++  memcpy (&listening[i].client.addr, &client, len);
++  listening[i].client.len = len;
+ }
+ 
+ static void app_read (void)
+@@ -1619,10 +1967,19 @@ static void app_read (void)
+   i = app[1];
+   fprintf (stderr, "NCP: Application read %u octets from connection %u.\n",
+            app[2], i);
+-  connection[i].flags |= CONN_READ;
++  if (i >= CONNECTIONS)
++    return;
+   memcpy (&connection[i].reader.addr, &client, len);
+   connection[i].reader.len = len;
+-  ncp_all (connection[i].host, connection[i].rcv.link, 1, 8 * app[2]);
++  if (connection[i].host == -1 || (connection[i].flags & CONN_DEAD)
++      || CONN_GOT_RCV_CLS(i, ==)) {
++    if (!flush_carry (i))
++      reply_read (i, packet, 0); // End of file.
++    return;
++  }
++  connection[i].flags |= CONN_READ;
++  connection[i].read_octets = app[2];
++  allocate (i);
+ }
+ 
+ static void reply_write (uint8_t i, uint16_t length)
+@@ -1667,9 +2024,16 @@ static void app_write (int n)
+   int i = app[1];
+   fprintf (stderr, "NCP: Application write, %u bytes to connection %u.\n",
+            n, i);
+-  connection[i].flags |= CONN_WRITE;
++  if (i >= CONNECTIONS)
++    return;
+   memcpy (&connection[i].writer.addr, &client, len);
+   connection[i].writer.len = len;
++  if (connection[i].host == -1 || (connection[i].flags & CONN_DEAD)
++      || CONN_GOT_SND_CLS(i, ==)) {
++    reply_write (i, 0);
++    return;
++  }
++  connection[i].flags |= CONN_WRITE;
+   if (n > sizeof connection[i].buffer - 5)
+     n = sizeof connection[i].buffer - 5;
+   when_all (i, app + 2, 8 * n, send_data, send_data_timeout);
+@@ -1686,17 +2050,107 @@ static void app_close (void)
+ {
+   int i = app[1];
+   fprintf (stderr, "NCP: Application close, connection %u.\n", i);
+-  connection[i].flags &= ~CONN_APPS;
+-  connection[i].flags |= CONN_CLOSE;
++  if (i >= CONNECTIONS)
++    return;
+   memcpy (&connection[i].client.addr, &client, len);
+   connection[i].client.len = len;
+-  CONN_SENT_RCV_CLS(i, =);
+-  CONN_SENT_SND_CLS(i, =);
+-  ncp_cls (connection[i].host, connection[i].rcv.lsock, connection[i].rcv.rsock);
+-  ncp_cls (connection[i].host, connection[i].snd.lsock, connection[i].snd.rsock);
++  if (connection[i].host == -1 || (connection[i].flags & CONN_DEAD)) {
++    reply_close (i);
++    destroy (i);
++    return;
++  }
++  connection[i].flags &= ~CONN_APPS;
++  connection[i].flags |= CONN_CLOSE;
++  /* Close each half that is connected and not closed by the remote
++     already (then we have answered its CLS); a half that is not in use,
++     or a simplex connection the remote never asked for, needs nothing. */
++  if (connection[i].rcv.lsock == 0 || connection[i].rcv.rsock == 0) {
++    CONN_GOT_RCV_CLS(i, =);
++    CONN_SENT_RCV_CLS(i, =);
++  } else if (CONN_GOT_RCV_CLS(i, !=)) {
++    CONN_SENT_RCV_CLS(i, =);
++    ncp_cls (connection[i].host, connection[i].rcv.lsock, connection[i].rcv.rsock);
++  }
++  if (connection[i].snd.lsock == 0 || connection[i].snd.rsock == 0) {
++    CONN_GOT_SND_CLS(i, =);
++    CONN_SENT_SND_CLS(i, =);
++  } else if (CONN_GOT_SND_CLS(i, !=)) {
++    CONN_SENT_SND_CLS(i, =);
++    ncp_cls (connection[i].host, connection[i].snd.lsock, connection[i].snd.rsock);
++  }
++  if (CONN_GOT_RCV_CLS(i, ==) && CONN_GOT_SND_CLS(i, ==)) {
++    reply_close (i);
++    destroy (i);
++    return;
++  }
+   unless_cls (i, cls_timeout);
+ }
+ 
++/* Wait for a simplex connection from host to local socket lsock (even:
++   we receive, odd: we send) from remote socket rsock, or any if 0; for
++   the data connection of FTP, which the server opens.  The reply comes
++   at once; read and write wait until the connection is there. */
++static void app_simplex (void)
++{
++  uint8_t reply[3];
++  uint8_t host = app[1];
++  uint32_t lsock = sock (app + 2);
++  uint32_t rsock = sock (app + 6);
++  int i = make_open (host, 0, 0, 0, 0);
++  fprintf (stderr, "NCP: Application simplex socket %u:%u on host %03o, "
++           "connection %d.\n", lsock, rsock, host, i);
++  reply[0] = WIRE_SIMPLEX+1;
++  reply[1] = 0;
++  reply[2] = 255;
++  if (i != -1) {
++    connection[i].flags = CONN_SIMPLEX;
++    memcpy (&connection[i].client.addr, &client, len);
++    connection[i].client.len = len;
++    if ((lsock & 1) == 0) {
++      connection[i].rcv.lsock = lsock;
++      connection[i].rcv.rsock = rsock;
++      connection[i].rcv.link = alloc_link (host);
++      connection[i].rcv.size = 0;
++    } else {
++      connection[i].snd.lsock = lsock;
++      connection[i].snd.rsock = rsock;
++      connection[i].snd.size = app[10];
++    }
++    reply[1] = i;
++    reply[2] = 0;
++  }
++  if (sendto (fd, reply, sizeof reply, 0, (struct sockaddr *)&client, len) == -1)
++    fprintf (stderr, "NCP: sendto %s error: %s.\n",
++             client.sun_path, strerror (errno));
++}
++
++static void put32 (uint8_t *p, uint32_t x)
++{
++  p[0] = x >> 24;
++  p[1] = x >> 16;
++  p[2] = x >> 8;
++  p[3] = x;
++}
++
++/* The sockets of a connection. */
++static void app_sockets (void)
++{
++  uint8_t reply[18];
++  int i = app[1];
++  memset (reply, 0, sizeof reply);
++  reply[0] = WIRE_SOCKETS+1;
++  reply[1] = i;
++  if (i < CONNECTIONS) {
++    put32 (reply + 2, connection[i].rcv.lsock);
++    put32 (reply + 6, connection[i].rcv.rsock);
++    put32 (reply + 10, connection[i].snd.lsock);
++    put32 (reply + 14, connection[i].snd.rsock);
++  }
++  if (sendto (fd, reply, sizeof reply, 0, (struct sockaddr *)&client, len) == -1)
++    fprintf (stderr, "NCP: sendto %s error: %s.\n",
++             client.sun_path, strerror (errno));
++}
++
+ static void application (void)
+ {
+   ssize_t n;
+@@ -1724,6 +2178,8 @@ static void application (void)
+   case WIRE_WRITE:      app_write (n - 2); break;
+   case WIRE_INTERRUPT:  app_interrupt (); break;
+   case WIRE_CLOSE:      app_close (); break;
++  case WIRE_SIMPLEX:    app_simplex (); break;
++  case WIRE_SOCKETS:    app_sockets (); break;
+   default:              fprintf (stderr, "NCP: bad application request.\n"); break;
+   }
+ }
+@@ -1797,6 +2253,10 @@ void ncp_init (void)
+   memset (&server, 0, sizeof server);
+   server.sun_family = AF_UNIX;
+   path = getenv ("NCP");
++  if (path == NULL) {
++    fprintf (stderr, "NCP: set NCP to the path of the socket for applications.\n");
++    exit (1);
++  }
+   strncpy (server.sun_path, path, sizeof server.sun_path - 1);
+   if (bind (fd, (struct sockaddr *)&server, sizeof server) == -1) {
+     fprintf (stderr, "NCP: bind error: %s.\n", strerror (errno));
+@@ -1834,10 +2294,12 @@ int main (int argc, char **argv)
+       tv.tv_usec = 0;
+     } else {
+       if (imp_fd_isset (&rfds)) {
+-        memset (packet, 0, sizeof packet);
+-        imp_receive_message (packet, &n);
++        /* Not into packet: answers are made there while a message with
++           several control commands is still being taken apart. */
++        memset (received, 0, sizeof received);
++        imp_receive_message (received, &n);
+         if (n > 0)
+-          process_imp (packet, n);
++          process_imp (received, n);
+       }
+       if (FD_ISSET (fd, &rfds)) {
+         application ();
+diff --git a/src/ncp.h b/src/ncp.h
+index 7027eb4..ce69e1d 100644
+--- a/src/ncp.h
++++ b/src/ncp.h
+@@ -8,3 +8,8 @@ extern int ncp_read (int connection, void *data, int *length);
+ extern int ncp_write (int connection, void *data, int *length);
+ extern int ncp_interrupt (int connection);
+ extern int ncp_close (int connection);
++extern int ncp_simplex (int host, unsigned lsock, unsigned rsock, int size,
++                        int *connection);
++extern int ncp_sockets (int connection, unsigned *rcv_local,
++                        unsigned *rcv_remote, unsigned *snd_local,
++                        unsigned *snd_remote);
+diff --git a/src/wire.h b/src/wire.h
+index 45c526f..9523fcd 100644
+--- a/src/wire.h
++++ b/src/wire.h
+@@ -7,6 +7,8 @@
+ #define WIRE_WRITE       9
+ #define WIRE_INTERRUPT  11
+ #define WIRE_CLOSE      13
++#define WIRE_SIMPLEX    15
++#define WIRE_SOCKETS    17
+ 
+ static int wire_check (int type, int size)
+ {
+@@ -25,6 +27,10 @@ static int wire_check (int type, int size)
+   case WIRE_INTERRUPT+1: return size == 2;
+   case WIRE_CLOSE:       return size == 2;
+   case WIRE_CLOSE+1:     return size == 2;
++  case WIRE_SIMPLEX:     return size == 11;
++  case WIRE_SIMPLEX+1:   return size == 3;
++  case WIRE_SOCKETS:     return size == 2;
++  case WIRE_SOCKETS+1:   return size == 18;
+   default:               return 0;
+   }
+ }
+-- 
+2.56.1
+

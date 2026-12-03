@@ -1,0 +1,34 @@
+arpatest — provenance and licences
+=====================================
+
+This directory is a frozen copy of parts of arpanet-zoo, plus one JSON file and
+one shell script of ours. It is not tracked against upstream: a copy is a copy.
+
+  arpa, lib/, web/, cages/imp/, cages/linux/, tests/
+      from arpanet-zoo, github.com/aap/arpanet-zoo
+      frozen at commit 5d52fd99d3e15ac05cf10b2ffa6b9562829f6e1f (2026-12-03)
+      no licence file in that repository; redistribution in this kit is cleared
+      with the author (aap), who is a collaborator on this project
+
+  impcode/impcode.simh, impcode/impconfig.simh
+      the IMP program, from the same place (tenex-zoo/net/), ca 1973 firmware
+
+  /opt/imp/src/linux-ncp
+      Lars Brinkhoff's linux-ncp, github.com/larsbrinkhoff/linux-ncp, ref f76665b,
+      with the three patches arpanet-zoo applies (patches/ here, kept as
+      provenance; the tree in src/linux-ncp is already patched)
+      no licence file in that repository; cleared with the author (Lars), also a
+      collaborator on this project
+
+  simulator
+      open-simh/simh at 87eb7d5e with this project's front panel layer
+      (src/open-simh, built by /opt/imp/install.sh with PANEL=1)
+
+  ours
+      network.json         the four-IMP network this kit demonstrates
+      panel-node.sh        which node drives the front panel
+      cages/linux/run.sh   two added lines: a TELNET server on each Linux host, so that
+                           `arpa telnet HOST-n` and the page's button land in a shell
+                           instead of being refused, and a PATH for that shell.
+                           Everything else in that file is upstream's.
+      arpatest.sh          the verbs above

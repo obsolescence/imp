@@ -1,0 +1,7 @@
+{
+  "hosts": [
+    {"name": "DUMMY", "imp": 4, "host": 2, "cage": "./dummy-cage",
+     "type": "TENEX", "server": false, "user": true, "new": true,
+     "os": "a test of the cage interface", "note": "tests/dummy-cage: only a process"}
+  ]
+}

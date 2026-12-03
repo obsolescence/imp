@@ -1,0 +1,310 @@
+diff --git a/apps/telnet.c b/apps/telnet.c
+index 3642107..4eadd2a 100644
+--- a/apps/telnet.c
++++ b/apps/telnet.c
+@@ -8,6 +8,7 @@
+ #include <signal.h>
+ #include "ncp.h"
+ #include <sys/wait.h>
++#include <sys/prctl.h>
+ #include "tty.h"
+ 
+ #define OLD_TELNET    1
+@@ -86,6 +87,16 @@ static const unsigned char bin_options[] = {
+ 
+ static int net_fd = -1; // To the writer, for answers to options.
+ 
++/* A reader or writer child ends with the process that made it: else a
++   killed ncp-telnet leaves its reader waiting in ncp_read for ever, and
++   ncpd keeps the connection open for it (and the remote host its line). */
++static void with_parent (pid_t parent)
++{
++  prctl (PR_SET_PDEATHSIG, SIGTERM);
++  if (getppid () != parent)
++    exit (0);
++}
++
+ static void answer (unsigned char verb, unsigned char opt)
+ {
+   unsigned char reply[3] = { IAC, verb, opt };
+@@ -269,6 +280,7 @@ static void process_bin (unsigned char data, int rfd, int wfd)
+ static int reader (int connection)
+ {
+   unsigned char data[200];
++  pid_t parent;
+   int fds[2];
+   int size;
+   ssize_t n = 0;
+@@ -276,11 +288,13 @@ static int reader (int connection)
+     exit (1);
+   fcntl (fds[0], F_SETFD, FD_CLOEXEC);
+   fcntl (fds[1], F_SETFD, FD_CLOEXEC);
++  parent = getpid ();
+   reader_pid = fork();
+   if (reader_pid) {
+     close (fds[1]);
+     return fds[0];
+   }
++  with_parent (parent);
+   close (fds[0]);
+ 
+   if (ncp_init (NULL) == -1)
+@@ -309,6 +323,7 @@ static int reader (int connection)
+ static int writer (int connection)
+ {
+   unsigned char data[200], *ptr;
++  pid_t parent;
+   ssize_t n, m;
+   int fds[2];
+   int size;
+@@ -318,11 +333,13 @@ static int writer (int connection)
+   fcntl (fds[0], F_SETFD, FD_CLOEXEC);
+   fcntl (fds[1], F_SETFD, FD_CLOEXEC);
+ 
++  parent = getpid ();
+   writer_pid = fork();
+   if (writer_pid) {
+     close (fds[0]);
+     return fds[1];
+   }
++  with_parent (parent);
+   close (fds[1]);
+ 
+   if (ncp_init (NULL) == -1)
+diff --git a/src/ncp.c b/src/ncp.c
+index d1c66df..de7c3b2 100644
+--- a/src/ncp.c
++++ b/src/ncp.c
+@@ -11,6 +11,7 @@
+ #include <sys/un.h>
+ #include <sys/socket.h>
+ #include <sys/select.h>
++#include <time.h>
+ 
+ #include "imp.h"
+ #include "wire.h"
+@@ -104,6 +105,7 @@ static void send_cls_rcv (int i);
+ static void send_cls_snd (int i);
+ static void rfnm_timeout (int i);
+ static void cls_timeout (int i);
++static void drop_stale_snd_link (int host, int link, int keep);
+ 
+ static int fd;
+ static struct sockaddr_un server;
+@@ -268,6 +270,10 @@ static int find_snd_link (int host, int link)
+ {
+   int i;
+   for (i = 0; i < CONNECTIONS; i++) {
++    /* (Not one whose sending half is closing: the link may be another
++       connection's by now.) */
++    if ((connection[i].flags & CONN_CLOSE) || connection[i].snd.size == -1)
++      continue;
+     if (connection[i].host == host && connection[i].snd.link == link)
+       return i;
+   }
+@@ -370,7 +376,10 @@ static void destroy (int i)
+   connection[i].rcv.lsock = connection[i].rcv.rsock =
+     connection[i].snd.lsock = connection[i].snd.rsock = 0;
+   connection[i].flags = 0;
+-  connection[i].client.len = 0;
++  /* (also the reader's and writer's: a slot used again must not look
++     like one whose applications have gone, check_applications) */
++  connection[i].client.len = connection[i].reader.len =
++    connection[i].writer.len = 0;
+   connection[i].all_msgs = connection[i].all_bits = 0;
+   connection[i].rcv_msgs = connection[i].rcv_bits = 0;
+   connection[i].read_octets = 0;
+@@ -453,6 +462,8 @@ static int make_open (int host,
+   connection[i].snd.lsock = snd_lsock;
+   connection[i].snd.rsock = snd_rsock;
+   connection[i].flags = 0;
++  connection[i].client.len = connection[i].reader.len =
++    connection[i].writer.len = 0;
+   connection[i].rrp_time = time_tick - 1;
+   connection[i].rfnm_time = time_tick - 1;
+ 
+@@ -802,6 +813,8 @@ static void reply_close (uint8_t i)
+   connection[i].flags &= ~CONN_CLOSE;
+   reply[0] = WIRE_CLOSE+1;
+   reply[1] = i;
++  if (connection[i].client.len == 0)
++    return; /* The application has gone. */
+   if (sendto (fd, reply, sizeof reply, 0,
+               (struct sockaddr *)&connection[i].client.addr,
+               connection[i].client.len) == -1)
+@@ -889,6 +902,7 @@ static int process_rts (uint8_t source, uint8_t *data)
+     /* An application waits for this one: we send on it. */
+     connection[i].snd.rsock = rsock;
+     connection[i].snd.link = link;
++    drop_stale_snd_link (source, link, i);
+     connection[i].flags |= CONN_GOT_RTS | CONN_SENT_STR;
+     fprintf (stderr, "NCP: Simplex connection %d: RTS %u:%u link %u, "
+              "send STR size %u.\n", i, lsock, rsock, link,
+@@ -911,6 +925,7 @@ static int process_rts (uint8_t source, uint8_t *data)
+     connection[i].flags |= CONN_SERVER;
+     connection[i].snd.size = 32; //Send byte size for ICP.
+     connection[i].snd.link = link;
++    drop_stale_snd_link (source, link, i);
+     fprintf (stderr, "NCP: Confirm RTS, send STR sockets %u:%u size %u.\n",
+              connection[i].snd.lsock,
+              connection[i].snd.rsock,
+@@ -943,6 +958,7 @@ static int process_rts (uint8_t source, uint8_t *data)
+   } else if ((i = find_snd_sockets (source, lsock, rsock)) != -1) {
+     /* There already exists a connection for this socket pair. */
+     connection[i].snd.link = link;
++    drop_stale_snd_link (source, link, i);
+     connection[i].flags |= CONN_GOT_RTS;
+     if (connection[i].flags & CONN_SENT_STR) {
+       fprintf (stderr, "NCP: Confirmed STR, connection %d link %u.\n", i, link);
+@@ -976,6 +992,7 @@ static int process_rts (uint8_t source, uint8_t *data)
+       j = make_open (source, lsock-1, rsock+1, lsock, rsock);
+       connection[j].snd.size = connection[i].data_size;
+       connection[j].snd.link = link;
++      drop_stale_snd_link (source, link, j);
+       connection[j].rcv.link = alloc_link (source);
+       connection[j].flags |= CONN_OPEN | CONN_GOT_RTS;
+       connection[j].listen = connection[i].rcv.rsock;
+@@ -1574,6 +1591,8 @@ static void reply_read (uint8_t i, uint8_t *data, int n)
+   reply[0] = WIRE_READ+1;
+   reply[1] = i;
+   memcpy (reply + 2, data, n);
++  if (connection[i].reader.len == 0)
++    return; /* The application has gone. */
+   if (sendto (fd, reply, n + 2, 0,
+               (struct sockaddr *)&connection[i].reader.addr,
+               connection[i].reader.len) == -1)
+@@ -1992,6 +2011,8 @@ static void reply_write (uint8_t i, uint16_t length)
+   reply[1] = i;
+   reply[2] = length >> 8;
+   reply[3] = length;
++  if (connection[i].writer.len == 0)
++    return; /* The application has gone. */
+   if (sendto (fd, reply, sizeof reply, 0,
+               (struct sockaddr *)&connection[i].writer.addr,
+               connection[i].writer.len) == -1)
+@@ -2046,6 +2067,8 @@ static void app_interrupt (void)
+   ncp_ins (connection[i].host, connection[i].snd.link);
+ }
+ 
++static void close_connection (int i);
++
+ static void app_close (void)
+ {
+   int i = app[1];
+@@ -2059,6 +2082,13 @@ static void app_close (void)
+     destroy (i);
+     return;
+   }
++  close_connection (i);
++}
++
++/* Close both halves of connection i (for its application, or after the
++   application has gone); the answer goes to connection[i].client. */
++static void close_connection (int i)
++{
+   connection[i].flags &= ~CONN_APPS;
+   connection[i].flags |= CONN_CLOSE;
+   /* Close each half that is connected and not closed by the remote
+@@ -2151,6 +2181,95 @@ static void app_sockets (void)
+              client.sun_path, strerror (errno));
+ }
+ 
++/* The remote host has given a link for the connection keep: any other
++   connection of ours that still sends to that host on the same link is
++   stale.  The remote would not reuse a link that is in use, so it has
++   forgotten that connection: its NCP was restarted, or the connection was
++   abandoned and closed on that side only.  Left in the table, the stale
++   one would shadow the new one (find_snd_link finds the lower slot first):
++   the ALLs for the new connection would go to it, and nothing written to
++   the new connection would ever be sent ("Timeout sending data"). */
++static void drop_stale_snd_link (int host, int link, int keep)
++{
++  int i;
++  for (i = 0; i < CONNECTIONS; i++) {
++    if (i == keep || connection[i].host != host || connection[i].snd.link != link)
++      continue;
++    if ((connection[i].flags & CONN_CLOSE) || connection[i].snd.size == -1)
++      continue; /* Closing: find_snd_link passes it over. */
++    fprintf (stderr, "NCP: Link %u to %03o is now connection %d's: "
++             "connection %d is stale, dropped.\n", link, host, keep, i);
++    if (connection[i].flags & CONN_OPEN)
++      reply_open (i, host, connection[i].listen, 0, 0, 255);
++    if (connection[i].flags & CONN_READ)
++      reply_read (i, packet, 0);
++    if (connection[i].flags & CONN_WRITE)
++      reply_write (i, 0);
++    if (connection[i].flags & CONN_CLOSE)
++      reply_close (i);
++    destroy (i);
++  }
++}
++
++/* Whether the application at this address still exists: a datagram
++   socket can be connected to it only while its owner has it bound. */
++static int app_alive (const client_t *c)
++{
++  int s, ok;
++  if (c->len <= (socklen_t)sizeof (sa_family_t))
++    return -1; /* Not known. */
++  s = socket (AF_UNIX, SOCK_DGRAM, 0);
++  if (s == -1)
++    return 1;
++  ok = connect (s, (const struct sockaddr *)&c->addr, c->len) == 0
++    || (errno != ECONNREFUSED && errno != ENOENT);
++  close (s);
++  return ok;
++}
++
++/* Every few seconds: connections whose applications have all gone (a
++   killed client: nobody will ever close them) are closed on their behalf,
++   so that the remote host learns of it and frees what it holds for them,
++   and listen requests of applications that have gone are forgotten. */
++static void check_applications (void)
++{
++  static time_t last;
++  time_t now = time (NULL);
++  int i, known, alive, a, k;
++  if (now - last < 5)
++    return;
++  last = now;
++  for (i = 0; i < CONNECTIONS; i++) {
++    if (listening[i].sock != 0 && app_alive (&listening[i].client) == 0) {
++      fprintf (stderr, "NCP: Listener for socket %u has gone.\n",
++               listening[i].sock);
++      listening[i].sock = 0;
++    }
++    if (connection[i].host == -1 || (connection[i].flags & CONN_CLOSE))
++      continue;
++    known = alive = 0;
++    for (k = 0; k < 3; k++) {
++      a = app_alive (k == 0 ? &connection[i].client
++                     : k == 1 ? &connection[i].reader : &connection[i].writer);
++      if (a != -1)
++        known++;
++      if (a == 1)
++        alive++;
++    }
++    if (known == 0 || alive > 0)
++      continue;
++    fprintf (stderr, "NCP: The applications of connection %d have gone: "
++             "closing it.\n", i);
++    connection[i].client.len = connection[i].reader.len =
++      connection[i].writer.len = 0;
++    if (connection[i].flags & CONN_DEAD) {
++      destroy (i);
++      continue;
++    }
++    close_connection (i);
++  }
++}
++
+ static void application (void)
+ {
+   ssize_t n;
+@@ -2305,5 +2424,6 @@ int main (int argc, char **argv)
+         application ();
+       }
+     }
++    check_applications ();
+   }
+ }

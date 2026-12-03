@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+#include <sys/prctl.h>
 
 #include "h316_defs.h"
 #include "panel.h"
@@ -594,6 +596,17 @@ int h316_panel_run_requested (void)
 void h316_panel_start (void)
 {
     const char *env = getenv ("IMP_PANEL");
+
+    /* A binary that carries file capabilities runs with dumpable=0, and then
+     * /proc/<pid>/cwd cannot be read even by the user who owns the process.
+     * arpanet-zoo decides whether a node is alive from its pid *and* its
+     * working directory, so without this every IMP it starts looks dead.  This
+     * changes nothing about the capabilities themselves, and it runs before the
+     * IMP_PANEL check so the headless instances get it too. */
+    if (prctl (PR_SET_DUMPABLE, 1) != 0)
+        fprintf (stderr, "h316: prctl (PR_SET_DUMPABLE): %s\n", strerror (errno));
+    if (getenv ("IMP_PANEL_DEBUG") != NULL)
+        fprintf (stderr, "h316: dumpable=%d after the attempt\n", prctl (PR_GET_DUMPABLE));
 
     if (panel_up)
         return;

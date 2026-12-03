@@ -11,17 +11,20 @@
 #   PLAIN=1   ./install.sh              plain line-based output (also automatic
 #                                       when the output is not a terminal)
 #
-# DEMO STATE — read this before expecting anything to be built.
-# The simulator source is not in this repository yet. This installer therefore
-# does the three things that are already true and useful:
-#
-#   1. checks the machine (Pi model, GPIO access, network, disk),
+# WHAT IT DOES
+#   1. checks the machine (Pi model, GPIO access, network, disk) and makes sure
+#      the package at /opt/imp belongs to you and is writable,
 #   2. installs the build and simulator dependencies,
-#   3. sets — and re-applies — the privileges the panel driver needs to run a
-#      real-time thread and to touch the GPIO.
+#   3. builds the simulator with the panel layer: make PANEL=1 h316,
+#   4. builds Lars Brinkhoff's linux-ncp from src/linux-ncp,
+#   5. builds the panel test programs,
+#   6. links every compiled binary into bin/,
+#   7. sets — and re-applies — the privileges the panel driver needs.
 #
-# The build step is present but skipped until the source lands; it says so
-# instead of pretending to work.
+# The privileges differ by kind, which matters:
+#   the simulator runs boot scripts that you or a kit can edit, so it gets the
+#   capability only, never setuid; the panel test programs are ours end to end
+#   and take setuid plus the capability, as on the PiDP-10 and PiDP-11.
 #
 # UI: two-zone VT-100 layout. The step's progress is painted at the top
 # (checkmarks, notes, input markers) and every command's output streams into a
@@ -45,10 +48,15 @@ SELF_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 IMP_DIR="${IMP_DIR:-$SELF_DIR}"
 BIN_DIR="$IMP_DIR/bin"
 
-# Binaries that get the real-time privilege. 'imp' is the panel-enabled
-# simulator and does not exist yet; the tester does, and it runs the same
-# multiplexing thread, so it needs the same cap_sys_nice.
-BINARIES=(imp imp-panel-test)
+# Privileges, per kind of binary (see the header). Resolved through the bin/
+# links, so the capability lands on the real file and survives the link.
+SIM_CAPS=(imp)
+PANEL_SETUID=(imp-panel-test imp-panel-test2)
+
+# Where the builds write, before bin/ links to them.
+SIM_BUILD=src/open-simh
+NCP_BUILD=src/linux-ncp
+TESTER_BUILD=build
 
 SUDO_OK=0
 CLEANED=0
@@ -481,7 +489,11 @@ pi_model() {
 # SDL2 and GTK are optional and off by default: the IMP's display is the panel,
 # not a window.
 PKGS_BUILD="build-essential git libcap2-bin"
-PKGS_SIM="libpcap-dev libedit-dev libvdeplug-dev"
+# What this H316 actually links against (ldd on the built binary):
+#   libpcre2-8, libedit, libtinfo, and the SIMH globals png/z/vdeplug.
+PKGS_SIM="libpcre2-dev libedit-dev libncurses-dev libpng-dev zlib1g-dev libvdeplug-dev"
+# Needed by arpatest at run time, not by the builds.
+PKGS_RUN="python3 tmux telnet"
 PKGS_GUI="libsdl2-dev libsdl2-image-dev libsdl2-net-dev libsdl2-ttf-dev libgtk-3-dev"
 
 pkg_missing() {  # $@ = package names; prints the missing ones
@@ -490,6 +502,172 @@ pkg_missing() {  # $@ = package names; prints the missing ones
         dpkg -s "$p" >/dev/null 2>&1 || out="$out $p"
     done
     printf '%s' "${out# }"
+}
+
+# --- install directory -------------------------------------------------------
+# The package must belong to the user who builds in it and who runs it. A
+# tarball unpacked as root, or a clone made with sudo, leaves /opt/imp owned by
+# root, and every later write would need sudo. Fix that once, here.
+ensure_install_dir() {
+    local dir="$IMP_DIR" owner
+    owner="$(id -un):$(id -g -n)"
+
+    if [ ! -d "$dir" ]; then
+        if [ "$DRY" = 1 ]; then
+            step_item "Would create $dir and copy the package into it"
+            return 0
+        fi
+        mkdir -p "$dir" 2>/dev/null || { ensure_sudo; sudo -n mkdir -p "$dir" || fail_exit "cannot create $dir"; }
+        if [ "$SELF_DIR" != "$dir" ]; then
+            cp -a "$SELF_DIR"/. "$dir"/ 2>/dev/null || { ensure_sudo; sudo -n cp -a "$SELF_DIR"/. "$dir"/ || fail_exit "copying the package to $dir failed"; }
+        fi
+    fi
+
+    # A second, different tree in the same place is a mistake, not an upgrade.
+    if [ "$DRY" = 0 ] && [ ! -f "$dir/Makefile" ] && [ ! -d "$dir/src/panel" ]; then
+        fail_exit "$dir exists but does not look like the IMP package — move it aside first"
+    fi
+
+    if [ "$DRY" = 1 ]; then
+        step_item "Would ensure $dir is owned by $owner and writable"
+        return 0
+    fi
+    if [ "$(stat -c %U:%G "$dir" 2>/dev/null)" != "$owner" ] || [ ! -w "$dir" ]; then
+        ensure_sudo
+        sudo -n chown -R "$owner" "$dir" || fail_exit "chown of $dir failed"
+    fi
+    touch "$dir/.imp-write-test" 2>/dev/null && rm -f "$dir/.imp-write-test" \
+        || fail_exit "$dir is not writable by $(id -un)"
+    step_item "$dir: owned by $owner and writable"
+}
+
+# --- builds ------------------------------------------------------------------
+build_simulator() {
+    if [ ! -f "$IMP_DIR/$SIM_BUILD/makefile" ]; then
+        fail_exit "no simulator source at $SIM_BUILD — the package is incomplete"
+    fi
+    # A binary from the other build mode makes make answer "up to date".
+    [ "$DRY" = 1 ] || rm -f "$IMP_DIR/$SIM_BUILD/BIN/h316"
+    act "make -C '$IMP_DIR/$SIM_BUILD' PANEL=1 PANELD='$IMP_DIR/src/panel' PINCRTLD='$IMP_DIR/src/pinctrl' h316" \
+        || fail_exit "the simulator did not build — the output above says why"
+    if [ "$DRY" = 0 ] && [ ! -x "$IMP_DIR/$SIM_BUILD/BIN/h316" ]; then
+        fail_exit "the simulator did not link"
+    fi
+    step_item "Simulator with the panel layer: $SIM_BUILD/BIN/h316"
+}
+
+build_linuxncp() {
+    if [ ! -f "$IMP_DIR/$NCP_BUILD/src/makefile" ] && [ ! -f "$IMP_DIR/$NCP_BUILD/src/Makefile" ]; then
+        step_item "No linux-ncp sources at $NCP_BUILD" bad
+        fail_exit "the NCP sources are missing — arpatest needs them"
+    fi
+    act "make -C '$IMP_DIR/$NCP_BUILD/src'" || fail_exit "ncpd did not build"
+    act "make -C '$IMP_DIR/$NCP_BUILD/apps'" || fail_exit "the NCP applications did not build"
+    if [ "$DRY" = 0 ]; then
+        local p
+        for p in src/ncpd apps/ncp-telnet apps/ncp-ftp apps/ncp-mailsrv; do
+            [ -x "$IMP_DIR/$NCP_BUILD/$p" ] || fail_exit "$p is missing after the build"
+        done
+    fi
+    step_item "linux-ncp: ncpd, ncp-telnet, ncp-ftp, ncp-mailsrv in $NCP_BUILD"
+}
+
+build_testers() {
+    act "make -C '$IMP_DIR'" || fail_exit "the panel test programs did not build"
+    if [ "$DRY" = 0 ] && [ ! -x "$IMP_DIR/$TESTER_BUILD/imp-panel-test2" ]; then
+        fail_exit "the panel test program is missing after the build"
+    fi
+    step_item "Panel test programs: $TESTER_BUILD/"
+}
+
+# --- bin/: links to every compiled binary ------------------------------------
+# The PiDP-10 and PiDP-11 tradition: bin/ holds symlinks, so there is one place
+# to look and one place to put in PATH, and the binaries stay where they build.
+link_binaries() {
+    local pair name target
+    for pair in \
+        "imp:$SIM_BUILD/BIN/h316" \
+        "imp-panel-test:$TESTER_BUILD/imp-panel-test" \
+        "imp-panel-test2:$TESTER_BUILD/imp-panel-test2" \
+        "ncpd:$NCP_BUILD/src/ncpd" \
+        "ncp-telnet:$NCP_BUILD/apps/ncp-telnet" \
+        "ncp-ftp:$NCP_BUILD/apps/ncp-ftp" \
+        "ncp-mailsrv:$NCP_BUILD/apps/ncp-mailsrv" \
+        "ncp-ping:$NCP_BUILD/apps/ncp-ping"
+    do
+        name="${pair%%:*}"
+        target="${pair#*:}"
+        [ -e "$IMP_DIR/$target" ] || continue
+        if [ "$DRY" = 1 ]; then
+            step_note "would link bin/$name -> ../$target"
+            continue
+        fi
+        mkdir -p "$BIN_DIR" 2>/dev/null || true
+        rm -f "$BIN_DIR/$name"
+        ln -s "../$target" "$BIN_DIR/$name" || fail_exit "could not link bin/$name"
+    done
+    step_item "bin/ holds a link to every built binary"
+}
+
+# name in bin/ -> the real file the privileges belong on. bin/ holds symlinks
+# and setcap does not follow symlinks (chmod does), so the capabilities must be
+# set on the targets.
+privpath() {
+    case "$1" in
+        imp)             printf '%s' "$IMP_DIR/$SIM_BUILD/BIN/h316" ;;
+        imp-panel-test)  printf '%s' "$IMP_DIR/$TESTER_BUILD/imp-panel-test" ;;
+        imp-panel-test2) printf '%s' "$IMP_DIR/$TESTER_BUILD/imp-panel-test2" ;;
+    esac
+}
+
+# Report one binary's privileges. $1 = name in bin/, $2 = its real path,
+# $3 = what it should be, in words.
+report_caps() {
+    local name="$1" p="$2" want="$3"
+    if [ "$DRY" = 1 ]; then
+        step_item "$name: would get cap_sys_nice ($want)"
+        return 0
+    fi
+    say_cmd "getcap $p; ls -l $p"
+    emit "$(getcap "$p" 2>/dev/null)"
+    emit "$(ls -l "$p")"
+    if ! getcap "$p" 2>/dev/null | grep -q cap_sys_nice; then
+        step_item "cap_sys_nice missing on $name" bad
+        fail_exit "could not set cap_sys_nice on $p"
+    fi
+    case "$name" in
+        imp)
+            case "$(stat -c '%A' "$p" 2>/dev/null)" in
+                *s*)
+                    step_item "$name has the setuid bit — the simulator must not" bad
+                    fail_exit "$p must not be setuid: it runs user-supplied boot scripts" ;;
+            esac ;;
+    esac
+    step_item "$name: $want"
+}
+
+# --- the privilege helper ----------------------------------------------------
+# make and the installer both need a way to set file capabilities without a
+# password every time. The answer, as on the PiDP-10 and PiDP-11, is one
+# root-owned argument-free script and a sudoers rule naming exactly that path.
+install_helpers() {
+    local helper=/usr/local/sbin/imp-privileges rule=/etc/sudoers.d/imp-privileges
+    if [ ! -f "$IMP_DIR/scripts/imp-privileges" ]; then
+        step_item "scripts/imp-privileges is missing" bad
+        fail_exit "the privilege helper is not in the package"
+    fi
+    ensure_sudo
+    act_sudo "sudo -n install -o root -g root -m 755 '$IMP_DIR/scripts/imp-privileges' $helper" \
+        || fail_exit "could not install $helper"
+    if [ "$DRY" = 0 ] && [ ! -f "$rule" ]; then
+        act_sudo "printf '%s\\n' '$(id -un) ALL=(root) NOPASSWD: $helper' | sudo -n tee $rule >/dev/null" \
+            || fail_exit "could not write $rule"
+        act_sudo "sudo -n chmod 440 $rule" || fail_exit "could not set the mode of $rule"
+    fi
+    if [ "$DRY" = 0 ]; then
+        act_sudo "sudo -n visudo -c" || fail_exit "visudo rejected the sudoers rule"
+    fi
+    step_item "$helper installed, sudoers rule in place (make privileges works without a password)"
 }
 
 # --- step 6 body, shared by the install walk and --privileges ----------------
@@ -519,36 +697,46 @@ apply_privileges() {  # $1 = 1 to allow the gpio-group fix prompt
         step_item "No /dev/gpiomem — not a Pi, or the GPIO driver is not loaded" bad
     fi
 
-    # (b) Real-time priority, and the setuid bit that PiDP-10 also sets.
+    # (b) The real-time capability, and setuid only where it belongs.
     step_note ""
     step_note "${DIM}Both live in file metadata, so a rebuild loses them.${RESET}"
-    for b in "${BINARIES[@]}"; do
-        if [ -f "$BIN_DIR/$b" ]; then
-            found=1
-            if [ "$DRY" = 1 ] || [ "$(stat -c '%A' "$BIN_DIR/$b" 2>/dev/null)" != *s* ]; then
-                act_sudo "sudo -n chmod +s $BIN_DIR/$b" || fail_exit "chmod +s failed on $b"
-            fi
-            if [ "$DRY" = 1 ] || ! getcap "$BIN_DIR/$b" 2>/dev/null | grep -q cap_sys_nice; then
-                act_sudo "sudo -n setcap cap_sys_nice+ep $BIN_DIR/$b" || fail_exit "setcap failed on $b"
-            fi
-            if [ "$DRY" = 0 ]; then
-                say_cmd "getcap $BIN_DIR/$b; ls -l $BIN_DIR/$b"
-                emit "$(getcap "$BIN_DIR/$b" 2>/dev/null)"
-                emit "$(ls -l "$BIN_DIR/$b")"
-                if getcap "$BIN_DIR/$b" 2>/dev/null | grep -q cap_sys_nice; then
-                    step_item "Real-time privilege set on $b (cap_sys_nice)"
-                else
-                    step_item "cap_sys_nice missing on $b" bad
-                    fail_exit "could not set cap_sys_nice on $BIN_DIR/$b"
-                fi
-            else
-                emit "cap_sys_nice+ep"
-                step_item "Real-time privilege set on $b (cap_sys_nice)"
-            fi
+
+    found=0
+    local p mode
+    for b in "${SIM_CAPS[@]}"; do
+        p="$(privpath "$b")"
+        [ -e "$p" ] || continue
+        found=1
+        # A stale setuid bit from an older installer is a hole, not a feature.
+        mode="$(stat -c '%A' "$p" 2>/dev/null)"
+        case "$mode" in
+            *s*)
+                act_sudo "sudo -n chmod -s $p" || fail_exit "could not clear the setuid bit on $b"
+                step_note "cleared a stale setuid bit on $b — the simulator must not be setuid" ;;
+        esac
+        if [ "$DRY" = 1 ] || ! getcap "$p" 2>/dev/null | grep -q cap_sys_nice; then
+            act_sudo "sudo -n setcap cap_sys_nice+ep $p" || fail_exit "setcap failed on $b"
         fi
+        report_caps "$b" "$p" "capability only — no setuid"
     done
+
+    for b in "${PANEL_SETUID[@]}"; do
+        p="$(privpath "$b")"
+        [ -e "$p" ] || continue
+        found=1
+        mode="$(stat -c '%A' "$p" 2>/dev/null)"
+        case "$mode" in
+            *s*) ;;
+            *) act_sudo "sudo -n chmod +s $p" || fail_exit "chmod +s failed on $b" ;;
+        esac
+        if [ "$DRY" = 1 ] || ! getcap "$p" 2>/dev/null | grep -q cap_sys_nice; then
+            act_sudo "sudo -n setcap cap_sys_nice+ep $p" || fail_exit "setcap failed on $b"
+        fi
+        report_caps "$b" "$p" "setuid and capability"
+    done
+
     if [ "$found" = 0 ]; then
-        step_note "${YELLOW}No simulator binary in $BIN_DIR yet — nothing to mark.${RESET}"
+        step_note "${YELLOW}No binaries in $BIN_DIR yet — nothing to mark.${RESET}"
         step_note "${DIM}After the first build, run:  ./install.sh --privileges${RESET}"
     fi
     [ "$need_group" = 1 ] && return 0
@@ -557,7 +745,7 @@ apply_privileges() {  # $1 = 1 to allow the gpio-group fix prompt
 
 # --- mode: install -----------------------------------------------------------
 walk_install() {
-    local total=6
+    local total=8
 
     # 1 -------------------------------------------------------------- system
     step_begin 1 $total "Checking your system"
@@ -607,6 +795,7 @@ walk_install() {
         mkdir -p "$BIN_DIR" 2>/dev/null || true
     fi
     step_item "Binary directory: $BIN_DIR"
+    ensure_install_dir
     if git -C "$IMP_DIR" rev-parse --show-toplevel >/dev/null 2>&1; then
         act "git -C $IMP_DIR rev-parse --show-toplevel" "$IMP_DIR"
         step_item "Git checkout recognised"
@@ -673,38 +862,62 @@ walk_install() {
             step_item "Optional graphics libraries skipped"
         fi
     fi
-    step_hint
-
-    # 5 --------------------------------------------------------------- build
-    step_begin 5 $total "Building"
-    if [ -f "$IMP_DIR/Makefile" ]; then
-        if ui_confirm "Build now (make)?" y; then
-            if act "make -C '$IMP_DIR'"; then
-                step_item "Build finished"
-                if [ "$DRY" = 0 ] && [ -d "$BIN_DIR" ]; then
-                    for b in "$BIN_DIR"/*; do
-                        [ -x "$b" ] && step_note "${DIM}built: $(basename "$b")${RESET}"
-                    done
-                fi
-            else
-                fail_exit "build failed — see the output above"
-            fi
-        else
-            step_item "Build skipped by request"
-        fi
+    step_note ""
+    step_note "${DIM}Needed later by arpatest: $PKGS_RUN${RESET}"
+    miss="$(pkg_missing $PKGS_RUN)"
+    if [ "$DRY" = 1 ]; then
+        act "sudo -n apt-get install -y $PKGS_RUN" "Setting up tmux ..."
+        step_item "Runtime packages handled"
+    elif [ -z "$miss" ]; then
+        step_item "Runtime packages already installed ($PKGS_RUN)"
+    elif ui_confirm "Install the runtime packages now ($miss)?" y; then
+        ensure_sudo
+        act_sudo "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y $miss" \
+            || fail_exit "could not install: $miss"
+        step_item "Runtime packages installed (${miss})"
     else
-        step_note "${YELLOW}No Makefile in $IMP_DIR — nothing to build.${RESET}"
-        step_item "Build: nothing to do"
+        step_note "${YELLOW}Runtime packages skipped — arpatest will not start without them.${RESET}"
     fi
     step_hint
 
-    # 6 ---------------------------------------------------------- privileges
-    step_begin 6 $total "Setting real-time privileges"
+    # 5 ------------------------------------------------------ build simulator
+    step_begin 5 $total "Building the simulator"
+    step_note "${DIM}make PANEL=1 h316 — a few minutes on a Pi 4, longer on a Zero 2 W.${RESET}"
+    if ui_confirm "Build the simulator with the panel layer now?" y; then
+        build_simulator
+    else
+        step_item "Simulator build skipped by request"
+    fi
+    step_hint
+
+    # 6 -------------------------------------------------------- build linux-ncp
+    step_begin 6 $total "Building linux-ncp"
+    step_note "${DIM}Lars Brinkhoff's NCP daemon and its applications, from $NCP_BUILD.${RESET}"
+    if ui_confirm "Build linux-ncp now?" y; then
+        build_linuxncp
+    else
+        step_item "linux-ncp build skipped by request"
+    fi
+    step_hint
+
+    # 7 --------------------------------------------- testers, and the bin/ links
+    step_begin 7 $total "Building the panel test programs, and linking bin/"
+    if ui_confirm "Build the panel test programs now?" y; then
+        build_testers
+    else
+        step_item "Tester build skipped by request"
+    fi
+    link_binaries
+    step_hint
+
+    # 8 ---------------------------------------------------------- privileges
+    step_begin 8 $total "Setting real-time privileges"
+    install_helpers
     apply_privileges 1
     step_hint
 
     local marked=0 b
-    for b in "${BINARIES[@]}"; do [ -f "$BIN_DIR/$b" ] && marked=$((marked + 1)); done
+    for b in "${SIM_CAPS[@]}" "${PANEL_SETUID[@]}"; do [ -e "$BIN_DIR/$b" ] && marked=$((marked + 1)); done
     finish_screen \
         "${GREEN}Install walk finished.${RESET}" \
         "" \
@@ -712,9 +925,10 @@ walk_install() {
         "              $PKGS_SIM" \
         "" \
         "Real-time privileges: $([ "$marked" = 0 ] && echo 'no binary yet — applied after the first build' || echo "set on $marked binary/binaries in $BIN_DIR")" \
+        "  simulator: capability only (it runs your boot scripts); testers: setuid + capability" \
         "Re-apply after EVERY rebuild:   ./install.sh --privileges   (or make privileges)" \
         "" \
-        "${DIM}The panel test program builds today. The simulator itself is not in the repository yet.${RESET}"
+        "${DIM}Next: arpatest, in src/arpatest. It needs nothing more from this installer.${RESET}"
 }
 
 # --- mode: privileges only ---------------------------------------------------
@@ -733,6 +947,7 @@ walk_privileges() {
     step_hint
 
     step_begin 2 2 "Applying setuid and cap_sys_nice"
+    install_helpers
     apply_privileges 0
     step_hint
 
@@ -745,9 +960,11 @@ walk_privileges() {
 
 # --- mode: check -------------------------------------------------------------
 walk_check() {
-    local miss_b miss_s miss_g b ok=1
+    local miss_b miss_s miss_g miss_r b ok=1 pair caps mode p need_s need_cap
     printf '\nIMP installer — check only, nothing will be changed\n%s\n' "$RULE"
     printf '%-22s %s\n' "package dir"  "$IMP_DIR"
+    printf '%-22s %s\n' "owner"        "$(stat -c '%U:%G' "$IMP_DIR" 2>/dev/null || echo missing)"
+    printf '%-22s %s\n' "writable"     "$([ -w "$IMP_DIR" ] && echo yes || echo NO)"
     printf '%-22s %s\n' "binary dir"   "$BIN_DIR"
     printf '%-22s %s\n' "architecture" "$(uname -m)"
     printf '%-22s %s\n' "hardware"     "$(pi_model)"
@@ -756,21 +973,65 @@ walk_check() {
     printf '%s\n' "$RULE"
     miss_b="$(pkg_missing $PKGS_BUILD)"
     miss_s="$(pkg_missing $PKGS_SIM)"
+    miss_r="$(pkg_missing $PKGS_RUN)"
     miss_g="$(pkg_missing $PKGS_GUI)"
     printf '%-22s %s\n' "build tools"     "${miss_b:-all present}"
     printf '%-22s %s\n' "sim libraries"   "${miss_s:-all present}"
+    printf '%-22s %s\n' "runtime packages" "${miss_r:-all present}"
     printf '%-22s %s\n' "optional gui"    "${miss_g:-all present}"
     printf '%s\n' "$RULE"
-    for b in "${BINARIES[@]}"; do
-        if [ -f "$BIN_DIR/$b" ]; then
-            printf '%-22s %s\n' "binary $b" "present, $(getcap "$BIN_DIR/$b" 2>/dev/null | sed 's/.* //' || echo 'no caps') $(stat -c '%A' "$BIN_DIR/$b" 2>/dev/null)"
+    for p in src/panel src/open-simh src/linux-ncp; do
+        if [ -e "$IMP_DIR/$p" ]; then
+            printf '%-22s %s\n' "source $p" "present"
         else
-            printf '%-22s %s\n' "binary $b" "not built"
+            printf '%-22s %s\n' "source $p" "MISSING"
+            ok=0
+        fi
+    done
+    printf '%s\n' "$RULE"
+    for pair in imp:$SIM_BUILD/BIN/h316 \
+                imp-panel-test:$TESTER_BUILD/imp-panel-test \
+                imp-panel-test2:$TESTER_BUILD/imp-panel-test2 \
+                ncpd:$NCP_BUILD/src/ncpd \
+                ncp-telnet:$NCP_BUILD/apps/ncp-telnet \
+                ncp-ftp:$NCP_BUILD/apps/ncp-ftp \
+                ncp-mailsrv:$NCP_BUILD/apps/ncp-mailsrv
+    do
+        b="${pair%%:*}"
+        p="${pair#*:}"
+        if [ ! -x "$IMP_DIR/$p" ]; then
+            printf '%-22s %s\n' "$b" "NOT BUILT ($p)"
+            ok=0
+            continue
+        fi
+        caps="$(getcap "$IMP_DIR/$p" 2>/dev/null | sed 's/.* //')"
+        mode="$(stat -c '%A' "$IMP_DIR/$p" 2>/dev/null)"
+        if [ -L "$BIN_DIR/$b" ]; then
+            printf '%-22s %s\n' "$b" "ok, $mode, ${caps:-no caps}"
+        else
+            printf '%-22s %s\n' "$b" "built but NOT LINKED in bin/, $mode"
+            ok=0
+        fi
+        case " ${PANEL_SETUID[*]} " in
+            *" $b "*) need_s=1 ;;
+            *)        need_s=0 ;;
+        esac
+        case "$mode" in
+            *s*) [ "$need_s" = 1 ] || { printf '%-22s %s\n' "" "WARNING: $b must not be setuid"; ok=0; } ;;
+            *)   [ "$need_s" = 0 ] || { printf '%-22s %s\n' "" "WARNING: $b should be setuid"; ok=0; } ;;
+        esac
+        case " ${PANEL_SETUID[*]} ${SIM_CAPS[*]} " in
+            *" $b "*) need_cap=1 ;;
+            *)        need_cap=0 ;;
+        esac
+        if [ "$need_cap" = 1 ] && [ -z "$caps" ]; then
+            printf '%-22s %s\n' "" "WARNING: $b has no cap_sys_nice — run ./install.sh --privileges"
             ok=0
         fi
     done
     [ -n "$miss_b" ] && ok=0
     [ -n "$miss_s" ] && ok=0
+    [ -n "$miss_r" ] && ok=0
     printf '%s\n' "$RULE"
     if [ "$ok" = 1 ]; then printf 'Ready.\n\n'; else printf 'Not ready yet — run ./install.sh --install\n\n'; fi
     return 0
@@ -783,9 +1044,9 @@ intro_screen() {
         printf 'This prepares a Raspberry Pi to drive the replica IMP front panel\n'
         printf 'from a SIMH-based IMP simulator.\n\n'
         printf 'Please see github.com/obsolescence/imp for details.\n\n'
-        printf 'DEMO STATE: the simulator source is not in the repository yet.\n'
-        printf 'This installer sets up the dependencies and the real-time privileges,\n'
-        printf 'and skips the build with a note saying so.\n\n'
+        printf 'It installs the dependencies, builds the simulator with the panel\n'
+        printf 'layer, builds linux-ncp, builds the panel test programs, links every\n'
+        printf 'binary into bin/, and sets the real-time privileges.\n\n'
         if [ "$DRY" = 1 ]; then printf '*** DRY RUN — nothing will be installed or changed. ***\n\n'; fi
         printf '[ Enter ] to continue\n'
         if [ -t 0 ]; then read -r _ || exit 0; fi
@@ -816,9 +1077,9 @@ intro_screen() {
     printf '%s│%s│\n' "$ind" "$(boxrow '')"
     printf '%s│%s│\n' "$ind" "$(boxrow '  github.com/obsolescence/imp')"
     printf '%s│%s│\n' "$ind" "$(boxrow '')"
-    printf '%s│%s│\n' "$ind" "$(boxrow '  DEMO STATE — the simulator source is not in the')"
-    printf '%s│%s│\n' "$ind" "$(boxrow '  repository yet. This sets up dependencies and the')"
-    printf '%s│%s│\n' "$ind" "$(boxrow '  real-time privileges, and skips the build.')"
+    printf '%s│%s│\n' "$ind" "$(boxrow '  Builds the simulator with the panel layer, linux-ncp')"
+    printf '%s│%s│\n' "$ind" "$(boxrow '  and the test programs; links them into bin/; sets')"
+    printf '%s│%s│\n' "$ind" "$(boxrow '  the real-time privileges.')"
     printf '%s│%s│\n' "$ind" "$(boxrow '')"
     printf '%s│%s│\n' "$ind" "$(boxrow '[ Enter ] to continue' c)"
     printf '%s│%s│\n' "$ind" "$(boxrow '')"
@@ -851,7 +1112,7 @@ main() {
             printf '%s(dry run — nothing will be installed or changed)%s\n' "$DIM" "$RESET"
         fi
         printf '\nWhat would you like to do?\n\n'
-        printf '  1) Install / update the dependencies\n'
+        printf '  1) Install / update: dependencies, builds, bin/ links, privileges\n'
         printf '  2) Re-apply real-time privileges (after a rebuild)\n'
         printf '  3) Check the installation, change nothing\n'
         printf '  4) Exit\n\n'

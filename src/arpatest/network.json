@@ -1,0 +1,41 @@
+{
+  "name": "arpatest",
+  "description": "Your IMP at node 2 with a host of its own, one transit IMP, and a far host",
+  "portoffset": 0,
+  "runtime": "run",
+
+  "settings": {
+    "imp": {"code": "impcode"}
+  },
+
+  "sources": {
+    "linux-ncp": {
+      "git": "https://github.com/larsbrinkhoff/linux-ncp", "ref": "f76665b",
+      "note": "already patched in /opt/imp/src/linux-ncp, built by /opt/imp/install.sh"
+    }
+  },
+
+  "imps": [
+    {"number": 2, "site": "YOUR IMP", "pos": [26.3, 16.6],
+     "note": "the replica: its front panel is live, and it has a host of its own"},
+    {"number": 3, "site": "TRANSIT",  "pos": [34.2, 16.6],
+     "note": "no host: it exists to be the hop between your IMP and the far one"},
+    {"number": 4, "site": "SANDBOX",  "pos": [41.9, 16.6]}
+  ],
+
+  "lines": [
+    {"imps": [2, 3], "note": "your IMP to the transit IMP"},
+    {"imps": [3, 4], "note": "the transit IMP to SANDBOX"}
+  ],
+
+  "hosts": [
+    {"name": "HOST-2", "imp": 2, "host": 1, "cage": "linux", "type": "NCP",
+     "server": true, "user": true, "new": true,
+     "os": "linux-ncp: ncpd, ncp-telnet, ncp-ftp, ncp-mailsrv",
+     "hardware": "the host computer (UDP to its IMP)"},
+    {"name": "HOST-4", "imp": 4, "host": 1, "cage": "linux", "type": "NCP",
+     "server": true, "user": true, "new": true,
+     "os": "linux-ncp: ncpd, ncp-telnet, ncp-ftp, ncp-mailsrv",
+     "hardware": "the host computer (UDP to its IMP)"}
+  ]
+}

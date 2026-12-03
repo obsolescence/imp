@@ -15,6 +15,15 @@ shared columns, with a real-time multiplexing thread inside the simulator.
   driver must respect.
 - `doc/operation.md` — what every lamp and switch means, its function on the
   original machine, and how the panel is operated.
+- `src/arpatest/README.md` — the demo network the kit ships: three IMPs, two
+  Linux NCP hosts, and the two commands that use the replica IMP in both
+  directions. A frozen copy of arpanet-zoo; its NOTICE records the provenance
+  and the two lines we changed.
+- `src/linux-ncp` — Lars Brinkhoff's NCP for Linux, patched as arpanet-zoo
+  patches it and built in place by the installer. It provides `ncpd` and the
+  `ncp-telnet`, `ncp-ftp`, `ncp-mailsrv`, `ncp-ping` programs that `bin/` links.
+- `src/simh-glue/h316-panel.patch` — our whole change to SIMH as one patch,
+  verified to reproduce the working tree byte for byte.
 
 ## Installer
 
@@ -31,19 +40,32 @@ DRY_RUN=1 ./install.sh       simulate the whole flow, change NOTHING
 ```
 
 Same style as the agent-pdp1 installer: two-zone VT-100 screen, streaming log,
-plain mode when there is no terminal, safe to re-run. It sets the two things the
-panel driver needs — group `gpio` for `/dev/gpiomem`, and `cap_sys_nice` plus the
-setuid bit on the simulator binary — and states that both must be re-applied
-after every recompilation, because a new binary loses them.
+plain mode when there is no terminal, safe to re-run. Eight steps: machine check,
+the `/opt/imp` directory, build tools, libraries and runtime packages, the
+simulator, linux-ncp, the two panel testers plus the symlinks in `bin/`, and the
+privileges.
+
+The privileges are deliberately asymmetric. The two testers get `cap_sys_nice`
+*and* the setuid bit; the simulator gets `cap_sys_nice` only and is never setuid,
+because it runs user-supplied scripts. Group `gpio` covers `/dev/gpiomem`.
+`setcap` does not follow symlinks, so it is applied to the real files in `build/`
+and `src/open-simh/BIN/`, never to the links in `bin/`. All of it must be
+re-applied after every recompilation, because a new binary loses it:
+`./install.sh --privileges`, or `make privileges` if the helper is installed.
 
 ## Test program
 
 ```
-make                 # builds bin/imp-panel-test and bin/imp-panel-test2
+make                 # builds build/imp-panel-test and build/imp-panel-test2
+make links           # the symlinks in bin/ (the installer makes them too)
 make privileges      # cap_sys_nice + setuid on both (sudo, after every build)
 bin/imp-panel-test   # TUI: reads the switches, drives the lamps
 bin/imp-panel-test2  # the same, with lamp persistence (the glow)
+bin/imp              # the simulator with the panel layer (PANEL=1 h316)
 ```
+
+`bin/` holds symlinks only, in the PiDP tradition; the binaries themselves stay
+where they are built, which is why the privilege helper names the real files.
 
 No root needed to run it if you are in group `gpio`.
 
@@ -98,12 +120,37 @@ the selector position can be read from the lamps when the knob's pointer is
 wrong. Dimming uses the slice machinery, so with `--flicker` (levels < 2) these
 six show at full brightness.
 
+## The simulator and the demo network
+
+`src/open-simh` is our tree: upstream SIMH at `87eb7d5e` with the panel layer in
+`H316/h316_panel.c` and the hooks in `H316/h316_cpu.c`, built with
+`make PANEL=1 h316`. The engine is machine-agnostic and lives in `src/panel`
+(mux, gamma table, fades; the pin maps are `board_imp.c`), compiled into the
+simulator with `-I` — one copy, never vendored.
+
+`src/unmodified-open-simh-zoo-version` is the pristine reference the glue patch
+was made against, kept so a future merge starts from a known tree.
+
+`src/arpatest` is the demo the kit ships: three IMPs, the replica at node 2 with
+a host of its own, and two Linux NCP hosts that TELNET to each other across it.
+It is a frozen, pruned copy of arpanet-zoo — no tracking of upstream updates, by
+design — and the parts that are ours are `network.json`, `panel-node.sh`,
+`arpatest.sh`, one added line in `cages/linux/run.sh`, and the README and NOTICE.
+
 ## Status
 
-Documentation, installer and a panel test program. The simulator itself is not
-here yet; the test program is the bring-up step before the panel driver moves
-into it. Items that still need bench confirmation are listed at the end of each
-document.
+The panel is integrated and verified on hardware: registers, key-in, MA, FETCH,
+Y and M, single step, HALT INH, AUTO RESTART, and POWER as a kill switch. The
+installer builds everything and applies the privileges, and `src/arpatest` runs
+the three-IMP network with the replica carrying traffic in both directions.
+
+Open on the hardware side: the column-6 fault and the eight unfitted diodes
+(`doc/hardware.md` 3.4.2 and the diode list), the 1.5 kΩ column resistors that
+will let the temporary `ROW_GAP_NS` dimming go, and the tell-tale brightness
+floor. Open on the software side: privileges must be re-applied after every
+rebuild, the demo page has no password, and the simulator's console is not
+reachable in the demo's gated arrangement — the limits sections of
+`src/arpatest/README.md` say what that costs and what the fix would be.
 
 ## Sources
 

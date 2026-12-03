@@ -14,7 +14,9 @@
 # so this has to run after every build.  Usage:  make privileges
 set -e
 
-TESTERS="/opt/imp/bin/imp-panel-test /opt/imp/bin/imp-panel-test2"
+# Real files, not the bin/ links: bin/ is symlinks by tradition, chmod follows
+# them but setcap does not, so the capabilities must be set on the targets.
+TESTERS="/opt/imp/build/imp-panel-test /opt/imp/build/imp-panel-test2"
 SIM="/opt/imp/src/open-simh/BIN/h316"
 
 for b in $TESTERS; do

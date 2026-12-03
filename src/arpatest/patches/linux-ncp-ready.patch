@@ -1,0 +1,28 @@
+--- a/src/imp.c
++++ b/src/imp.c
+@@ -181,11 +181,11 @@
+   if (n != 2 * x + 10)
+     fprintf (stderr, "IMP: Receive bad length.\n");
+ 
+-  if (*length == 0)
+-    return;
+-
++  /* The flag word comes with every datagram, also one that carries only
++     the IMP's ready line (the patched H316 repeats it once a second): an
++     IMP that has nothing to say to the host is still up. */
+   x = (message[10] << 8) | message[11];
+-  if ((x & FLAG_READY) ^ imp_ready) {
++  if (n >= 12 && ((x & FLAG_READY) ^ imp_ready)) {
+     imp_ready = x & FLAG_READY;
+     if (imp_ready)
+       fprintf (stderr, "IMP: Ready.\n");
+@@ -194,6 +194,9 @@
+     imp_imp_ready (imp_ready);
+   }
+ 
++  if (*length == 0)
++    return;
++
+   memcpy (data, message + 12, n - 12);
+   data += n - 12;
+ 

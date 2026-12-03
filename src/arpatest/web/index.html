@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="arpa-token" content="@@TOKEN@@">
+<title>ARPANET · arpa web</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<div class="screen" id="screen">
+  <header class="top">
+    <h1>ARPANET</h1>
+    <label class="profile" id="profile" title="the configuration (profiles.json): arpa profiles, arpa use NAME">
+      <span class="muted">profile</span>
+      <select id="profile-sel" aria-label="profile"></select>
+    </label>
+    <span class="netname" id="netname"></span>
+    <span class="summary" id="summary">looking at the network…</span>
+    <span class="spacer"></span>
+    <button type="button" id="btn-upall" title="arpa up all: the IMPs first, then the hosts">UP ALL</button>
+    <button type="button" id="btn-downall" title="arpa down all: halt every system properly, then the IMPs">DOWN ALL</button>
+    <button type="button" id="btn-test" title="arpa test: TELNET, FTP and mail between the hosts, PASS/FAIL">TEST</button>
+    <span class="live" id="live" title="the page's last word from the server">…</span>
+  </header>
+
+  <div class="left">
+    <section class="panel network" id="p-net">
+      <h2 class="panel-title"><span>The network</span>
+        <span class="graph-tools" id="graph-tools">
+          <span class="moved" id="g-moved" hidden title="nodes placed by hand in this profile (remembered by this browser)">hand layout</span>
+          <span class="zoomv" id="g-zoom" title="zoom: wheel or pinch over the map, + and - keys; drag the background to pan">100%</span>
+          <button type="button" class="small" id="g-out" title="zoom out (- key)" aria-label="zoom out">−</button>
+          <button type="button" class="small" id="g-in" title="zoom in (+ key)" aria-label="zoom in">+</button>
+          <button type="button" class="small" id="g-fit" title="the whole network in view (0 key, or double-click the background)">FIT</button>
+          <button type="button" class="small" id="g-map" title="place the IMPs by the pos hints of the description (Oscar's 60x20 map of the topology file), their hosts around them; then drag to taste">MAP</button>
+          <button type="button" class="small" id="g-reset" title="forget the positions dragged by hand in this profile: back to the automatic layout">RESET LAYOUT</button>
+        </span></h2>
+      <div class="graph-wrap" id="graph-wrap" tabindex="0" aria-label="the network map: drag the background to pan, drag a node to move it, wheel to zoom; keys + - 0 and the arrows">
+        <div class="graph-empty" id="graph-empty" hidden></div>
+        <svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The network"></svg>
+      </div>
+    </section>
+    <div class="split-h" data-split="net" tabindex="0" role="separator" aria-orientation="horizontal" title="drag: the height of the map and the terminal; double-click: back to the default"></div>
+
+    <section class="panel term" id="p-term">
+      <h2 class="panel-title term-title">
+        <span class="tabs" id="term-tabs"><span class="muted">Console</span></span>
+        <span class="term-actions" id="term-actions"></span>
+      </h2>
+      <div class="term-body" id="term" tabindex="0" aria-label="terminal">
+        <pre id="term-pre"></pre>
+      </div>
+      <div class="term-status" id="term-status">select a node and press CONSOLE, or type "console NODE" below</div>
+    </section>
+    <div class="split-h" data-split="log" tabindex="0" role="separator" aria-orientation="horizontal" title="drag: the height of the terminal and the operator log; double-click: back to the default"></div>
+
+    <section class="panel log" id="p-log">
+      <h2 class="panel-title log-title">
+        <span>Operator log</span>
+        <span class="log-tools">
+          <select id="log-node" aria-label="node"><option value="">all nodes</option></select>
+          <select id="log-src" aria-label="source">
+            <option value="">consoles and operator's logs</option>
+            <option value="oplog">operator's logs only</option>
+            <option value="console">consoles only</option>
+          </select>
+          <input id="log-filter" type="search" placeholder="filter" aria-label="filter" spellcheck="false">
+          <span class="follow" id="log-follow">following</span>
+        </span>
+      </h2>
+      <div class="log-body" id="log-body"></div>
+    </section>
+  </div>
+  <div class="split-v" data-split="col" tabindex="0" role="separator" aria-orientation="vertical" title="drag: the width of the right column; double-click: back to the default"></div>
+
+  <aside class="right">
+    <section class="panel selected" id="p-sel">
+      <h2 class="panel-title" id="sel-title">Selected node</h2>
+      <div class="sel-body" id="sel-body"><p class="muted">Click a node in the network or a row of the host table.</p></div>
+    </section>
+
+    <section class="panel imp" id="p-imp">
+      <h2 class="panel-title imp-title"><span id="imp-title">IMP panel</span><span id="imp-ready"></span></h2>
+      <div class="imp-body" id="imp-body"><p class="muted">The IMP of the selected node.</p></div>
+    </section>
+
+    <section class="panel tables" id="p-tab">
+      <h2 class="panel-title tab-title">
+        <span class="tabs">
+          <button type="button" class="tab on" data-tab="hosts">Host list</button>
+          <button type="button" class="tab" data-tab="jobs">Jobs and tests <span id="jobs-badge"></span></button>
+          <button type="button" class="tab" data-tab="ftp" title="files of a host with an FTP server, through ncp-ftp on the Linux NCP host">Files (FTP)</button>
+        </span>
+      </h2>
+      <div class="tab-body" id="tab-hosts">
+        <table class="hosts" id="host-table">
+          <thead><tr><th title="the host's name (* = from a local overlay)">name</th><th title="the host number in decimal: 64 × host interface + IMP">addr</th><th title="the host number in octal, as the PDP-10 systems write it">octal</th><th title="IMP number / host interface (0-3) on that IMP">IMP/h</th><th>system</th><th>state</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="tab-body" id="tab-jobs" hidden></div>
+      <div class="tab-body ftp" id="tab-ftp" hidden>
+        <div class="ftp-head">
+          <div class="ftp-row">
+            <label>host <select id="ftp-host" aria-label="FTP host"></select></label>
+            <span class="ftp-srv muted" id="ftp-srv"></span>
+          </div>
+          <div class="ftp-row">
+            <label title="the user name at the far end">user <input id="ftp-user" autocomplete="off" spellcheck="false" size="8"></label>
+            <label title="kept in this page only (not stored, not in the dialogue: the client writes PASS ....)">password <input id="ftp-pass" type="password" autocomplete="off" size="8"></label>
+            <label title="TENEX asks for an account after the password; TOPS-20 does not">account <input id="ftp-acct" autocomplete="off" spellcheck="false" size="4"></label>
+          </div>
+          <div class="ftp-row">
+            <label title="another directory (SYSTEM or <SYSTEM>): listed and fetched as <DIR>NAME; empty: the login directory">directory <input id="ftp-dir" autocomplete="off" spellcheck="false" placeholder="login directory" size="14"></label>
+            <button type="button" class="small primary" id="ftp-list" data-ftp="list" title="LIST: the directory's files (a new FTP connection: login, CWD, LIST, BYE)">LIST</button>
+            <span class="ftp-modes" title="how a file you click is fetched">
+              <label><input type="radio" name="ftp-mode" value="text" checked> text</label>
+              <label title="TYPE I, BYTE 36: the 36-bit words as ncp-ftp stores them, two words in 9 octets (a bit stream, most significant bit first)"><input type="radio" name="ftp-mode" value="binary"> 36-bit</label>
+            </span>
+          </div>
+        </div>
+        <div class="ftp-status" id="ftp-status" aria-live="polite"></div>
+        <div class="ftp-files" id="ftp-files"></div>
+        <div class="ftp-row ftp-up">
+          <input type="file" id="ftp-file" aria-label="local text file to upload">
+          <label>as <input id="ftp-upname" autocomplete="off" spellcheck="false" size="14" placeholder="REMOTE.TXT"></label>
+          <button type="button" class="small" id="ftp-put" data-ftp="put" title="STOR: a local text file to the host (TYPE A: lines end with CR LF on the net)">UPLOAD</button>
+        </div>
+        <details class="ftp-log" id="ftp-log">
+          <summary>FTP dialogue <span class="muted" id="ftp-log-what"></span></summary>
+          <pre id="ftp-pre"></pre>
+        </details>
+      </div>
+    </section>
+  </aside>
+
+  <footer class="command">
+    <form id="cmd" autocomplete="off">
+      <label for="cmd-in" class="prompt">arpa</label>
+      <input id="cmd-in" spellcheck="false" placeholder="up sri-ai   down utah-20   console bbn-tenex   telnet sri-ai   status">
+    </form>
+    <div class="cmd-result" id="cmd-result" aria-live="polite"></div>
+  </footer>
+</div>
+
+<dialog id="confirm">
+  <form method="dialog">
+    <h3 id="confirm-title"></h3>
+    <p id="confirm-text"></p>
+    <div class="dlg-buttons">
+      <button value="cancel" type="submit">CANCEL</button>
+      <button value="ok" type="submit" class="primary" id="confirm-ok">OK</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

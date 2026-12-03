@@ -1,7 +1,24 @@
 bin/
 BIN/
+build/
+__pycache__/
 *.o
 *.d
+
+# arpatest: generated network state (configs, logs, pids, sockets, tmux socket)
+src/arpatest/run/
+
+# linux-ncp: built programs, made by /opt/imp/install.sh
+src/linux-ncp/src/ncpd
+src/linux-ncp/apps/ncp-discard
+src/linux-ncp/apps/ncp-echo
+src/linux-ncp/apps/ncp-finger
+src/linux-ncp/apps/ncp-finser
+src/linux-ncp/apps/ncp-ftp
+src/linux-ncp/apps/ncp-gateway
+src/linux-ncp/apps/ncp-mailsrv
+src/linux-ncp/apps/ncp-ping
+src/linux-ncp/apps/ncp-telnet
 
 # Agent working state, not project content
 .hermes/
