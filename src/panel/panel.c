@@ -268,9 +268,30 @@ static void all_led_rows_off(void)
     }
 }
 
+/* Select the GPIO function on every pin the panel uses. On BCM2835/2711
+ * gpio_set_dir() writes GPFSEL itself, so this is belt and braces there; on RP1
+ * the pin stays on whatever function it powered up with, and direction, level
+ * and level-read all go through SYS_RIO — which the pad ignores until FSEL
+ * selects it. Without this call a Pi 5 panel is dead: rows and columns never
+ * move and the switch columns read open. The reference PiDP drivers make the
+ * same call (pidp1 inRow()/outRow(), pidp10 ka10_pipanel.c). */
+static void panel_mux_pins(GPIO_FSEL_T led, GPIO_FSEL_T sw, GPIO_FSEL_T col)
+{
+    unsigned r, k;
+
+    for (r = 0; r < 3; r++)
+        gpio_set_fsel(led_row[r], led);
+    for (r = 0; r < 3; r++)
+        gpio_set_fsel(sw_row[r], sw);
+    for (k = 0; k < 16; k++)
+        gpio_set_fsel(col_pin[k], col);
+}
+
 static void panel_init_pins(void)
 {
     unsigned r, k;
+
+    panel_mux_pins(GPIO_FSEL_OUTPUT, GPIO_FSEL_INPUT, GPIO_FSEL_INPUT);
 
     all_led_rows_off();
     for (r = 0; r < 3; r++)
@@ -552,6 +573,8 @@ int panel_static_on(int row)
         return -1;
     }
 
+    panel_mux_pins(GPIO_FSEL_OUTPUT, GPIO_FSEL_INPUT, GPIO_FSEL_OUTPUT);
+
     for (r = 0; r < 3; r++)
         gpio_set_dir(sw_row[r], DIR_INPUT);   /* nothing drives the switches */
     for (k = 0; k < 16; k++) {
@@ -599,6 +622,8 @@ int panel_probe_on(int row)
         panel_unlock();
         return -1;
     }
+
+    panel_mux_pins(GPIO_FSEL_OUTPUT, GPIO_FSEL_OUTPUT, GPIO_FSEL_INPUT);
 
     all_led_rows_off();
     for (k = 0; k < 16; k++) {
