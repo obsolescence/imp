@@ -1,2 +1,12 @@
 bin/
+BIN/
 *.o
+*.d
+
+# Agent working state, not project content
+.hermes/
+
+# The SIMH source trees are a vendor checkout, not ours. Our changes to it are
+# kept as a patch set in src/simh-glue instead.
+src/open-simh/
+src/unmodified-open-simh-zoo-version/

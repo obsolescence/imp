@@ -1,0 +1,30 @@
+#!/bin/sh
+# imp-privileges — apply the two file-metadata privileges the panel needs.
+#
+# Installed as root and deliberately argument-free: the sudoers rule names this
+# exact path, so it cannot be pointed at another file.
+#
+#   cap_sys_nice   the multiplexing thread takes SCHED_FIFO; without it the
+#                  panel still works, just without a timing guarantee.
+#   setuid bit     on the two test programs, as the PiDP-10 installer does.
+#                  h316 does NOT get it: it runs user-supplied scripts, and a
+#                  setuid simulator would be a wide-open door.
+#
+# Both live in file metadata and the linker replaces the file on every relink,
+# so this has to run after every build.  Usage:  make privileges
+set -e
+
+TESTERS="/opt/imp/bin/imp-panel-test /opt/imp/bin/imp-panel-test2"
+SIM="/opt/imp/src/open-simh/BIN/h316"
+
+for b in $TESTERS; do
+    [ -x "$b" ] || continue
+    chmod +s "$b"
+    setcap cap_sys_nice+ep "$b"
+    printf '  %s: setuid + cap_sys_nice\n' "$b"
+done
+
+if [ -x "$SIM" ]; then
+    setcap cap_sys_nice+ep "$SIM"
+    printf '  %s: cap_sys_nice (no setuid bit)\n' "$SIM"
+fi

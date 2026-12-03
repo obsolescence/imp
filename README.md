@@ -39,30 +39,64 @@ after every recompilation, because a new binary loses them.
 ## Test program
 
 ```
-make                 # builds bin/imp-panel-test
-make privileges      # cap_sys_nice + setuid on the binary (sudo, after every build)
+make                 # builds bin/imp-panel-test and bin/imp-panel-test2
+make privileges      # cap_sys_nice + setuid on both (sudo, after every build)
 bin/imp-panel-test   # TUI: reads the switches, drives the lamps
+bin/imp-panel-test2  # the same, with lamp persistence (the glow)
 ```
 
 No root needed to run it if you are in group `gpio`.
+
+Only one program drives the panel at a time. The mux takes `/tmp/imp-panel.lock`
+with a non-blocking `flock`, writes its pid into it, and refuses to start if
+another instance (or the simulator later on) already holds it — naming that pid.
+A stale file is harmless: the kernel drops the lock the moment the holder dies,
+and killing a driver is exactly the case that used to leave two muxes fighting
+over the same matrix.
+
+`imp-panel-test2` is the same tester with the glow built in: every lamp fades in
+over 140 ms and out over 240 ms, by giving it a fraction of its row slot, so the
+panel glows like filament lamps instead of flickering. `--flicker` gives the hard
+on/off of the first program, `--fade-in`/`--fade-out` set the times and `--dwell`
+the row slot. The mux asks for tight timers so a slice is the length it says;
+that is why both programs now run a frame in ~0.55 ms instead of ~1.2 ms — and
+why `--dwell 215` (or so) is what restores the brightness the panel had before.
+The switches are read 10 times a second, not once per frame: they are
+human-operated and a scan costs more than a row of lamps.
 
 Bring-up aids: `--static R` drives LED row R (0, 1 or 2) high with all sixteen
 columns low and no multiplexing, so that row's lamps stay on steadily — the
 state to put a meter on; `--solid` lights everything through the normal mux;
 `--switches` reads the switch matrix and drives no LED at all (all three LED
-rows stay low), printing the decoded state whenever it changes; `--headless N`
-runs N frames with the demo pattern and prints timing plus a coverage check.
+rows stay low), printing the decoded state whenever it changes; `--no-swscan`
+is a diagnostic that skips the switch phase outright — switch rows held high,
+columns pulled up, no reads — so the lamps can be judged with no switch
+activity in the frame (the switch words then stop changing, and the frame runs
+faster because the scan is not paid for); `--headless N` runs N frames with the
+lights pattern and prints timing plus a coverage check.
 
-Keys: `q` quit, `d` demo pattern, `m` manual, `p` lamp walk, `space` pause.
-The first time you move any switch it drops out of the demo pattern by itself:
-from then on the 16-lamp row mirrors the 16 switches and RESET blanks it.
+Keys: `q` quit, `1` lights test (the flashing pattern), `m` manual, `p` lamp
+walk, `space` pause. It starts in the lamp walk — one lamp at a time, 250 ms
+each, 35 lamps in a pass of about 9 seconds (IMP19-24 are left out: the mux owns
+them, see below). The first time you move any
+switch it drops out of the running light by itself: from then on the 16-lamp
+row mirrors the 16 switches, and RESET clears it for half a second. The rotary
+line shows the corrected detent, with `[raw N]` appended while the rev A wiring
+correction of hardware.md 4.2.1 is in force.
 
 Patterns: the A row runs a synthetic instruction stream (6-bit command field,
 10-bit address scanning 0..1023), IMP1-4 and IMP5-8 are two slow binary
-counters, IMP9-24 show a two-lamp packet crossing the panel with a flash as it
+counters, IMP9-18 show a two-lamp packet crossing the panel with a flash as it
 arrives, and POWER_LED follows the power switch. `--headless N` runs N mux
 frames without the TUI and prints timing plus a coverage check proving that all
-41 lamps are exercised.
+35 driveable lamps are exercised.
+
+IMP19-24 do not take part in any pattern. They are the rotary tell-tales, driven
+by the mux itself: IMP19..IMP24 = OP, X, B, A, P/Y, M, exactly one of them lit
+and dimmed to two of the eight glow slices, none on an unused detent. That way
+the selector position can be read from the lamps when the knob's pointer is
+wrong. Dimming uses the slice machinery, so with `--flicker` (levels < 2) these
+six show at full brightness.
 
 ## Status
 

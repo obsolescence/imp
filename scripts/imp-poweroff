@@ -1,0 +1,11 @@
+#!/bin/sh
+# Power off the machine, the way the front panel POWER switch means it.
+#
+# Deliberately takes no arguments and does exactly one thing: anything this
+# script accepts is something a caller could talk it into doing as root. The
+# front panel glue runs it through `sudo -n`, and the sudoers rule names this
+# path on its own.
+#
+# IMP_PANEL_POWER=exit in the simulator's environment stops only the simulator,
+# which is what bench work wants; it never reaches this script.
+exec /usr/sbin/shutdown -h now

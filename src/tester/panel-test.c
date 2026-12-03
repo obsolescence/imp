@@ -4,7 +4,9 @@
  * What it does
  *   - drives the panel through the multiplexing thread in panel.c,
  *   - reads every switch and shows its position on a TUI of the panel,
- *   - runs a test pattern on the lamps that exercises all 41 of them,
+ *   - starts a running-light test: one lamp at a time, 250 ms each, so one pass
+ *     exercises all 41 lamps in about 10 seconds (the flashing pattern that
+ *     used to be the default is now the '1' key),
  *   - switches to manual mode the first time you touch any switch, after which
  *     the 16-lamp row mirrors the 16 switches, and RESET blanks it.
  *
@@ -64,6 +66,10 @@
 
 #define LED2_POWER   15          /* row2 col15  POWER_LED */
 
+/* One step of the running-light test. coverage() samples the same interval, so
+ * the two must agree. */
+#define WALK_STEP_MS 250
+
 static volatile sig_atomic_t quit_flag = 0;
 static void on_signal(int sig) { (void)sig; quit_flag = 1; }
 
@@ -98,15 +104,18 @@ static void pattern(uint32_t ms, int power_on, int walk, uint16_t l[3])
     uint16_t traffic, ctr_a, ctr_b;
 
     if (walk) {
-        /* Lamp walk: one lamp at a time, all 41 of them in a fixed order. */
+        /* Lamp walk: one lamp at a time in a fixed order,
+         * WALK_STEP_MS per lamp. */
         static const struct { unsigned char row, col; } seq[] = {
             {1,0},{1,1},{1,2},{1,3},{1,4},{1,5},{1,6},{1,7},{1,8},{1,9},{1,10},{1,11},
-            {2,0},{2,1},{2,2},{2,3},{2,4},{2,5},{2,6},{2,7},{2,8},{2,9},{2,10},{2,11},
+            {2,0},{2,1},{2,2},{2,3},{2,4},{2,5},   /* 2,6..2,11 are the rotary
+                                                    * tell-tales: the mux owns
+                                                    * them, so they are skipped */
             {0,15},{0,14},{0,13},{0,12},{0,11},{0,10},{0,9},{0,8},
             {0,7},{0,6},{0,5},{0,4},{0,3},{0,2},{0,1},{0,0},
             {2,15}
         };
-        unsigned i = (ms / 120) % (sizeof(seq) / sizeof(seq[0]));
+        unsigned i = (ms / WALK_STEP_MS) % (sizeof(seq) / sizeof(seq[0]));
         l[0] = l[1] = l[2] = 0;
         l[seq[i].row] = (uint16_t)(1u << seq[i].col);
         return;
@@ -165,15 +174,20 @@ static void draw(const panel_t *p, int mode, int walk, int paused,
     struct screen s;
     uint16_t l0 = p->lamps[0], l1 = p->lamps[1], l2 = p->lamps[2];
     uint16_t s0 = p->sw[0], s1 = p->sw[1], s2 = p->sw[2];
-    unsigned rot = (s1 >> SW1_ROT) & 0xF;
+    unsigned raw_rot = (s1 >> SW1_ROT) & 0xF;
+    unsigned rot = panel_rotary_fix(raw_rot);
+    char rot_note[16] = "";
     static const char *rot_name[16] = {
         "OP", "X", "B", "A", "P/Y", "M", "", "", "", "", "", "", "", "", "", ""
     };
-    const char *mode_name = walk ? "lamp walk" : (mode ? "manual" : "demo");
+    const char *mode_name = walk ? "lamp walk" : (mode ? "manual" : "lights");
+
+    if (rot != raw_rot)
+        snprintf(rot_note, sizeof(rot_note), " [raw %u]", raw_rot);
     int i;
 
     memset(&s, 0, sizeof(s));
-    app(&s, 0, " IMP front panel test   q quit   d demo   m manual   p walk   space pause");
+    app(&s, 0, " IMP front panel test   q quit   1 lights   m manual   p walk   space pause");
     app(&s, 1, " %s", "--------------------------------------------------------------------------------");
     app(&s, 2, " IMP DISPLAY PANEL");
     for (i = 0; i < 12; i++) {
@@ -206,8 +220,8 @@ static void draw(const panel_t *p, int mode, int walk, int paused,
     app(&s, 11, "   PFI/PFH %s   SENSE1 %s  SENSE2 %s  SENSE3 %s  SENSE4 %s",
         sw_glyph(s1, SW1_PFI), sw_glyph(s1, SW1_S1), sw_glyph(s1, SW1_S2),
         sw_glyph(s1, SW1_S3), sw_glyph(s1, SW1_S4));
-    app(&s, 12, "   ROTARY %u (%s)   MA/SI/RUN %s",
-        rot, rot < 6 ? rot_name[rot] : "?",
+    app(&s, 12, "   ROTARY %u (%s)%s   MA/SI/RUN %s",
+        rot, rot < 6 ? rot_name[rot] : "?", rot_note,
         ((s1 >> SW1_MA) & 1u) ? "MA" : (((s1 >> SW1_RUN) & 1u) ? "RUN" : "SI"));
     app(&s, 13, " %s", "--------------------------------------------------------------------------------");
     app(&s, 14, "   mode %-9s  %s  rt %-3s  frames %u.%u kHz",
@@ -298,13 +312,13 @@ static void coverage(void)
     {
         uint16_t w0 = 0, w1 = 0, w2 = 0;
         int n = 0;
-        for (t = 0; t < 41u * 120u; t += 120) {
+        for (t = 0; t < 35u * WALK_STEP_MS; t += WALK_STEP_MS) {
             pattern(t, 0, 1, l);
             w0 |= l[0]; w1 |= l[1]; w2 |= l[2];
             n += __builtin_popcount((unsigned)l[0]) + __builtin_popcount((unsigned)l[1])
                + __builtin_popcount((unsigned)l[2]);
         }
-        printf("  lamp walk %06o %06o %06o  %d lamps touched (expect 41)\n",
+        printf("  lamp walk %06o %06o %06o  %d lamps touched (expect 35)\n",
                w0, w1, w2, n);
     }
 }
@@ -313,9 +327,11 @@ static void coverage(void)
 static void print_switches(const panel_t *p)
 {
     uint16_t s0 = p->sw[0], s1 = p->sw[1], s2 = p->sw[2];
-    unsigned rot = (unsigned)((s1 >> SW1_ROT) & 0xF);
+    unsigned raw_rot = (unsigned)((s1 >> SW1_ROT) & 0xF);
+    unsigned rot = panel_rotary_fix(raw_rot);
     static const char *rot_name[6] = { "OP", "X", "B", "A", "P/Y", "M" };
     char sr[17];
+    char rotbuf[32];
     int i;
 
     for (i = 0; i < 16; i++)
@@ -323,11 +339,16 @@ static void print_switches(const panel_t *p)
     sr[16] = '\0';
 
     printf("SR0-15  %s   %04X\n", sr, s0);
-    printf("        POWER %u  PFI %u  SENSE %u %u %u %u  ROT %u %s  MCLR %u  S/F %u  P+1 %u  %s  START %u\n",
+    if (rot != raw_rot)
+        snprintf(rotbuf, sizeof(rotbuf), "%u %s [raw %u]", rot,
+                 rot < 6 ? rot_name[rot] : "?", raw_rot);
+    else
+        snprintf(rotbuf, sizeof(rotbuf), "%u %s", rot, rot < 6 ? rot_name[rot] : "?");
+    printf("        POWER %u  PFI %u  SENSE %u %u %u %u  ROT %s  MCLR %u  S/F %u  P+1 %u  %s  START %u\n",
            (s1 >> SW1_POWER) & 1u, (s1 >> SW1_PFI) & 1u,
            (s1 >> SW1_S1) & 1u, (s1 >> SW1_S2) & 1u,
            (s1 >> SW1_S3) & 1u, (s1 >> SW1_S4) & 1u,
-           rot, rot < 6 ? rot_name[rot] : "?",
+           rotbuf,
            (s1 >> SW1_MCLR) & 1u, (s1 >> SW1_SF) & 1u, (s1 >> SW1_PP1) & 1u,
            ((s1 >> SW1_MA) & 1u) ? "MA" : (((s1 >> SW1_RUN) & 1u) ? "RUN" : "SI"),
            (s1 >> SW1_START) & 1u);
@@ -396,9 +417,10 @@ static int probe_mode(int row)
 int main(int argc, char **argv)
 {
     panel_t p;
-    int use_hw = 1, walk = 0, mode = 0, paused = 0, solid = 0, static_mode = 0;
-    int switches = 0, static_row = 0, probe_row = -1;
-    long headless = -1;
+    int use_hw = 1, walk = 1, mode = 0, paused = 0, solid = 0, static_mode = 0;
+    int switches = 0, static_row = 0, probe_row = -1, no_swscan = 0;
+    long headless = -1, blank_us = -1;
+    unsigned pflags;
     uint32_t t0, t1, prev[3] = { 0, 0, 0 };
     int i, have_prev = 0;
     const char *note = "";
@@ -417,6 +439,10 @@ int main(int argc, char **argv)
                 static_row = argv[++i][0] - '0';
         } else if (!strcmp(argv[i], "--switches")) {
             switches = 1;
+        } else if (!strcmp(argv[i], "--no-swscan")) {
+            no_swscan = 1;
+        } else if (!strcmp(argv[i], "--blank") && i + 1 < argc) {
+            blank_us = strtol(argv[++i], NULL, 10);
         } else if (!strcmp(argv[i], "--probe") && i + 1 < argc) {
             probe_row = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--headless") && i + 1 < argc) {
@@ -428,8 +454,11 @@ int main(int argc, char **argv)
                    "  --solid      light every lamp continuously (meter/bring-up check)\n"
                    "  --static [R] no multiplexing: hold LED row R high so its 16 lamps stay on\n"
                    "  --switches   read the switches only, drive no LEDs at all\n"
+                   "  --no-swscan  diagnostic: skip the switch phase, lamps driven as usual\n"
+                   "  --blank US   darkness between LED rows, microseconds (default 20)\n"
                    "  --probe R    hold switch row R low steadily, print its column word (meter check)\n"
-                   "  --headless N run N mux frames with the demo pattern, print timing, exit\n",
+                   "  --headless N run N mux frames with the lights pattern, print timing, exit\n"
+                   "  keys: 1 lights test, p lamp walk, m manual, space pause, q quit\n",
                    argv[0]);
             return 0;
         } else {
@@ -437,6 +466,10 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+
+    pflags = (use_hw ? PANEL_HW : 0u) | (no_swscan ? PANEL_NO_SW_SCAN : 0u);
+    if (no_swscan)
+        note = "switch scan DISABLED (diagnostic) — switch words are frozen";
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -464,10 +497,13 @@ int main(int argc, char **argv)
 
     if (headless >= 0) {
         coverage();
-        if (panel_start(&p, use_hw ? PANEL_HW : 0u) != 0) {
+        if (panel_start(&p, pflags) != 0) {
             fprintf(stderr, "panel_start failed: %s\n", strerror(errno));
             return 1;
         }
+        if (blank_us >= 0)
+            p.blank_ns = blank_us * 1000;
+        panel_oneshot(&p, 2, SW2_RESET, 500);   /* slide switch, momentary action */
         t0 = now_ms();
         while (p.frames < (uint32_t)headless && !quit_flag) {
             uint32_t ms = now_ms() - t0;
@@ -506,10 +542,13 @@ int main(int argc, char **argv)
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    if (panel_start(&p, use_hw ? PANEL_HW : 0u) != 0) {
+    if (panel_start(&p, pflags) != 0) {
         fprintf(stderr, "panel_start failed: %s\n", strerror(errno));
         return 1;
     }
+    if (blank_us >= 0)
+        p.blank_ns = blank_us * 1000;
+    panel_oneshot(&p, 2, SW2_RESET, 500);       /* slide switch, momentary action */
     tui_enter();
 
     t0 = now_ms();
@@ -529,22 +568,27 @@ int main(int argc, char **argv)
                 pattern(ms, power_on, walk, l);
             }
             if (!walk && mode)
-                l[0] = ((p.sw[2] >> SW2_RESET) & 1u) ? 0 : p.sw[0];
+                l[0] = ((p.pulse >> SW2_RESET) & 1u) ? 0 : p.sw[0];
             p.lamps[0] = l[0];
             p.lamps[1] = l[1];
             p.lamps[2] = l[2];
         }
 
-        /* First switch change takes us out of the demo. */
-        if (have_prev &&
-            (p.sw[0] != prev[0] || p.sw[1] != prev[1] || p.sw[2] != prev[2])) {
-            if (!mode && !walk) {
+        /* The first scan only sets a baseline: the words go from zero to the
+         * switch positions, which is not somebody moving a switch. */
+        if (!have_prev) {
+            if (p.scans) {
+                prev[0] = p.sw[0]; prev[1] = p.sw[1]; prev[2] = p.sw[2];
+                have_prev = 1;
+            }
+        } else if (p.sw[0] != prev[0] || p.sw[1] != prev[1] || p.sw[2] != prev[2]) {
+            prev[0] = p.sw[0]; prev[1] = p.sw[1]; prev[2] = p.sw[2];
+            if (!mode) {
                 mode = 1;
-                note = "switch change seen — manual mode: lamps mirror the 16 switches, RESET blanks them";
+                walk = 0;        /* the switch mirror takes over from the walk */
+                note = "switch change seen — manual mode: lamps mirror the 16 switches, RESET clears them for half a second";
             }
         }
-        prev[0] = p.sw[0]; prev[1] = p.sw[1]; prev[2] = p.sw[2];
-        have_prev = 1;
 
         /* Frames per second, refreshed once a second. */
         {
@@ -564,7 +608,7 @@ int main(int argc, char **argv)
             char c;
             if (read(0, &c, 1) == 1) {
                 if (c == 'q' || c == 3) { quit_flag = 1; }
-                else if (c == 'd') { mode = 0; walk = 0; note = ""; }
+                else if (c == '1' || c == 'd') { mode = 0; walk = 0; note = "lights test"; }
                 else if (c == 'm') { mode = 1; walk = 0; note = ""; }
                 else if (c == 'p') { walk = !walk; mode = 0; note = walk ? "lamp walk" : ""; }
                 else if (c == ' ') { paused = !paused; note = paused ? "paused" : ""; }

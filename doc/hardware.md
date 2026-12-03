@@ -91,6 +91,42 @@ Each row net is the common **anode** of every lamp in that row. A lamp's cathode
 sits on its column net, so the panel drives LEDs high-side and sinks them on the
 column GPIO.
 
+### 3.1.1 Off-state leakage, and the 10 kΩ row pull-downs
+
+The UDN2981A output is a Darlington emitter follower: it sources current into the
+row net and cannot sink it. An inactive channel therefore does not hold its row
+at 0 V — the output is open, and nothing but leakage sits on the net.
+
+That leakage is not negligible. In a Darlington the first transistor's
+collector-base leakage becomes the second transistor's base current, so the pair
+leaks roughly hFE times a single device's I_CBO. Allegro specifies I_CEX at
+20 µA max at 25 °C (V_IN = 0.4 V, V_S = 50 V); the 200 µA figure in the older
+UDN2981-84 data sheet is the same parameter at 70 °C. It rises with reverse
+voltage and roughly doubles every 10 °C, so a warm board leaks more.
+
+With no other path, that current leaves an off row through whichever LEDs have
+their columns driven LOW — the only return path available — and the LED clamps
+the row net at its own forward voltage for that current, around 1.1-1.3 V, which
+is enough to glow faintly. That is why the ghost sits under the lit lamps of the
+active row and nowhere else, why all three rows show it, and why no scan timing
+removes it: it is DC, not a settling artefact. `--no-swscan` and any `--blank`
+value leave it unchanged.
+
+Fix as built: one 10 kΩ resistor from each row net (UDN outputs, pins 18/17/16)
+to ground. 10 kΩ holds 20 µA at 0.2 V and 50 µA at 0.5 V, both well below the
+LED's conduction knee; fitted to the first board it removed the ghost
+completely. The cost when the row is on is about 0.3 mA out of the 50-60 mA a
+fully lit row draws, and the resistor also discharges the row net at turn-off. A
+hotter build, or a part at the high end of the leakage spread, can use 4.7 kΩ
+(0.47 V at 100 µA, 0.94 V at 200 µA).
+
+To measure a board's leakage: pause the scan on a single lit lamp and read DC
+across that column's 390 Ω. I = V / 390 — 7.8 mV is 20 µA, 39 mV is 100 µA.
+
+A push-pull row driver would avoid the problem at the source: the PiDP-10's
+74HC238 actively drives an unselected row to 0 V and sinks its leakage. The
+pull-downs are the cheap equivalent on this board.
+
 ### 3.2 Columns
 
 Each column GPIO has a 390 Ω resistor in series with the column net. The same
@@ -119,6 +155,35 @@ This is what makes the shared columns legal:
 
 Diode count: 37 matrix diodes (D1–D36, D38) plus D37 in the LED supply.
 
+### 3.4.1 Prototype 1 build state — missing diodes
+
+Eight matrix diodes are not fitted on the current board, so those switches cannot be read:
+PFI and SENSE1-4 (row 1, columns 14..10) and MCLR, STORE/FETCH and P/P+1 (row 1,
+columns 5..3 — the three between the rotary and RUN/SI/MA). POWER was fitted after the
+first tests and reads correctly. Everything else — the 16 register toggles on row 0, the
+option toggles and RESET on row 2 — is populated. An unreadable switch reads as open,
+which is also what a switch in its down position reads, so the symptom is silent: the
+software sees a perfectly legal 0 where a closed contact was expected.
+
+### 3.4.2 Prototype 1 fault, 2026-12-03: column 6
+
+Column 6 (GPIO18, header pin 12) reads low even with its internal pull-up enabled, and the
+switch scan therefore reports it closed whatever the switches do. Three symptoms follow:
+LED 10 on row 0 is dark, the rotary reads only odd detents (bit 0 of its code is always 1,
+so detents 0, 2 and 4 — OP, B and P/Y — are unreachable), and register bit 6 cannot be
+keyed.
+
+It is **not** a plain short to ground. A short would light every lamp on that column
+whenever its row is driven high, and they stay dark. The pair of symptoms — reads low, will
+not light — points at the column's output stage instead: either GPIO18's driver is dead, or
+its 390 Ω series resistor is open or bridged at the pad. Measure in this order:
+
+1. GPIO18 to GND, panel idle. A few ohms: a bridge at the pad.
+2. Across the column 6 series resistor. 390 Ω is healthy; open means a lifted joint, which
+   by itself explains the dark lamps.
+3. If both look healthy, map column 6 to another GPIO in `board_imp.c` and light row 0. If
+   the lamp lights from the other pin, GPIO18's driver is dead.
+
 ### 3.5 Voltage budget and currents
 
 ```
@@ -134,6 +199,21 @@ across 390 Ω      ~1.0-1.5 V  →  roughly 3-4 mA per lit lamp
 16 lamps in one row put roughly 50 mA through one channel; the UDN2981A is rated
 500 mA per channel, so there is no thermal worry.
 
+**Prototype 1 is too bright, and the fix is provisional.** At 390 Ω a lit lamp runs
+at 3-4 mA peak, which with the panel's duty cycle is far more light than a 1969
+panel gave. The first response is in software, not in copper: `ROW_GAP_NS` in
+`src/panel/panel.c` inserts 1.7 ms of darkness after every row, which halves the
+light (12 % duty to 5.8 %) at the cost of a 10 ms frame instead of 5 ms — 100 Hz,
+still well clear of flicker. **That constant is a stopgap and should be set to 0
+once prototype 2 has larger series resistors.**
+
+For prototype 2, 1.5 kΩ per column is the recommended starting point: it takes the
+peak from about 3.5 mA to about 1 mA, a quarter of the light, which is a clear step
+rather than the 25 % that software alone can buy at a 60 Hz floor. If that is too
+dim, 1 kΩ; if still too bright, 2.2 kΩ. The dimmest software level (level 1, 25 µs
+of a row) survives all of these, because raising the resistor scales every level
+alike.
+
 The schematic carries a design note about D37: the diode drops the LED supply by
 0.6 V because Raspberry Pi power supplies often deliver 5.35 V rather than
 5.00 V, which overdrives the lamps and causes a "Pi Glow" effect in this circuit.
@@ -146,8 +226,11 @@ not be.
 
 One consequence worth knowing before debugging: with a lamp's row energised the
 anode sits around 3.0-3.4 V, and a column that is "off" is driven to 3.3 V. The
-margin is small by design. If lamps glow faintly when they should be dark, the
-first thing to check is that column HIGH is genuinely above the anode voltage.
+margin is small by design. A glow there appears on lamps whose column is HIGH
+while their row is lit; the leakage described in 3.1.1 appears instead under the
+lamps that are lit, and scales with the pattern rather than with the anode
+voltage. Check leakage first — it is the one that was actually found on the
+built boards — then this margin.
 
 ### 3.6 Power
 
@@ -167,6 +250,10 @@ supply and no power switching hardware: the POWER switch is a soft switch (see
 
 The lamps inside a row run with the column number: lamp bit *k* is on column *k*,
 so column 15 is the leftmost lamp of the row and column 0 the rightmost.
+
+led2 col6..col11 (IMP19..IMP24) are the rotary tell-tales: the mux lights exactly one
+of them, dimmed to two of eight glow slices, so the selector position can be read from
+the lamps instead of the knob's pointer. On an unused detent all six stay dark.
 
 Note the two halves of the panel disagree on direction: on the IMP bank the
 columns increase to the right (IMP1 is leftmost), while on the A bank and the SR
@@ -199,10 +286,10 @@ always works in column order.
 | row1 | 5 | col12 | SENSE2 | SW25 | |
 | row1 | 5 | col11 | SENSE3 | SW26 | |
 | row1 | 5 | col10 | SENSE4 | SW27 | |
-| row1 | 5 | col9  | ROTARY bit3 (MSB) | SW32 | 4-bit coded rotary, 6 detents used |
-| row1 | 5 | col8  | ROTARY bit2 | SW32 | |
-| row1 | 5 | col7  | ROTARY bit1 | SW32 | |
-| row1 | 5 | col6  | ROTARY bit0 (LSB) | SW32 | |
+| row1 | 5 | col9  | ROTARY code contact 2 | SW32 | 4-bit coded rotary, 6 detents used, see 4.2.1 |
+| row1 | 5 | col8  | ROTARY code contact 8 | SW32 | |
+| row1 | 5 | col7  | ROTARY code contact 4 | SW32 | |
+| row1 | 5 | col6  | ROTARY code contact 1 | SW32 | |
 | row1 | 5 | col5  | MASTER-CLEAR | SW28 | |
 | row1 | 5 | col4  | STORE-FETCH | SW29 | |
 | row1 | 5 | col3  | P/P+1 | SW30 | |
@@ -217,6 +304,35 @@ always works in column order.
 
 Row 1 is fully populated: all sixteen columns carry something. Rows 0 and 2 leave
 most of their columns unused.
+
+#### 4.2.1 Rotary switch: pin-out and the rev A column rotation
+
+The switch is an ECE ERD series rotary DIP, `ERD110RS` on this build, in the
+"3:3" package: six pins, three per edge, with the four code contacts and **two
+commons**:
+
+    top edge, pin 1..3      1    C    4
+    bottom edge, pin 4..6   2    C    8        (4 at the right end, 6 at the left)
+
+So pin 2 and pin 5 are the same wiper node. **Pin 5 is not needed** — one common
+is enough — and leaving it unconnected is correct. The `ERD210RS` variant is the
+same 3:3 part with a shaft instead of the flat rotor: identical pin-out, identical
+code, only the actuator and height differ, so the two can be mixed freely.
+
+The code contacts are the binary weights of the detent: 1, 2, 4, 8, with 0 = all
+open. Detents 0..9 therefore give 0, 1, 2, 3, 4, 5, 6, 7, 8, 9.
+
+**Rev A error:** the four corner pads were wired to columns 6..9 in ring order —
+top-left, top-right, bottom-left, bottom-right — which is contacts 1, 4, 8, 2, not
+1, 2, 4, 8. Measured on the built board, the code seen by the firmware at detents
+0..9 is 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, so the first six detents read
+OP, X, ?, ?, B, A instead of OP, X, B, A, P/Y, M.
+
+`panel_rotary_fix()` in the panel layer undoes the rotation for this board
+(bit0 ← bit0, bit1 ← bit3, bit2 ← bit1, bit3 ← bit2). Both testers go through it,
+and the simulator glue must too. The next PCB should wire the code contacts to
+col6..col9 in 1, 2, 4, 8 order, after which the call becomes the identity and
+should be deleted.
 
 ### 4.3 Board layout
 
@@ -299,6 +415,25 @@ that is driving high for a lamp that is off — about 2.4 mA per switch through
    HIGH again; the other two rows stay HIGH throughout
 5. restart the LED phase, which tri-states the switch rows again
 
+One switch, RESET, is a slide switch on this replica standing in for the
+original's momentary button. The mux turns its rising edge into one pulse:
+`panel_oneshot(row, col, ms)` names the position (row 2, col 11) and the pulse
+length (500 ms), the pulse appears in the words block (`pulse` bit 11) and it
+ends on time even though the switch is still closed. The switch has to be opened
+and closed again before it fires a second time — the operator's half of the
+momentary action. Nothing else in the layer knows which switch that is.
+
+The scan runs at **10 Hz** (`sw_interval_ms`), not once per frame: the switches
+are human-operated, and scanning them 1800 times a second cost more than driving
+the lamps did. Between scans the switch rows stay tri-stated and the words keep
+their last values. The settle is 100 µs per row — free at this cadence, and it
+leaves the column pull-up (390 R into ~100 pF against 50 k) no excuse.
+
+Consequence to know about: a momentary contact shorter than 100 ms can fall
+between scans. RESET is the only momentary switch on the operator row; if it
+ever feels unreliable, set `sw_interval_ms` to 40-50 (20-25 Hz) — the cost is
+still negligible.
+
 ### 5.3 Blanking interval
 
 A guard time after each row is switched off, before the columns change, is kept
@@ -321,9 +456,29 @@ Fewer rows and a much lighter matrix mean this panel can afford a longer dwell
 than the PiDP-10 for the same frame rate, which is why the lamps should come out
 noticeably brighter at the same or lower thread load.
 
+Measured on the built panel, switch scan included (10 Hz), with the thread's
+timer slack set to 1 ns: 150 µs dwell gives 0.55 ms per frame (1800 frames/s),
+500 µs gives 1.76 ms (570 frames/s) and 1200 µs gives 3.86 ms (259 frames/s).
+The frame rate is set by the dwell because the frame is dominated by what the
+rows sleep.
+
 ### 5.5 Thread and privileges
 
 Same approach as PiDP-10: a pthread on SCHED_FIFO for the multiplexing loop.
+
+One driver at a time: `panel_start()` takes `/tmp/imp-panel.lock` with a
+non-blocking `flock`, writes its pid into it and fails with `EBUSY` if another
+process holds it, printing the holder's pid. `--static` and `--probe` take the
+same lock. Two muxes on one matrix drive each other's rows, which reads as a
+wiring fault — the lock makes that impossible rather than a matter of discipline,
+and it is released by the kernel when a driver is killed.
+
+The mux consumes and produces one small block of words (`panel_words_t`: three
+lamp words in, three switch words out). By default that block lives inside
+`panel_t`; `panel_set_words()` points the mux at another one. That is the hook
+for the planned split in which the panel is its own process beside the simulator
+and the two exchange lamp and switch words through shared memory — the mux does
+not care where the block is.
 
 Hardware access goes through the `pinctrl` library of Raspberry Pi's `utils`
 package, vendored in `src/pinctrl/` (BSD-3, taken from the PiDP-10 tree). It
@@ -341,6 +496,37 @@ privilege: `cap_sys_nice` on the binary, which is what `install.sh` and
 `make privileges` set. The setuid bit PiDP-10 also sets is harmless and kept for
 consistency, but on current Raspberry Pi OS the group membership is what
 actually gets the panel talking.
+
+### 5.6 Lamp persistence — the glow
+
+A filament lamp does not switch, it heats and cools. The panel is driven by LEDs,
+but the display should behave like the machine's panel, so the mux gives every
+lamp an intensity and fades it: 140 ms from dark to full, 240 ms back down (the
+default of `imp-panel-test2`; `--fade-in`/`--fade-out` set them).
+
+The matrix has one knob per lamp — on or off while its row is lit — so intensity
+is made by burning the lamp for the first L of 8 slices of its row slot (leading
+edge). At the 150 µs dwell a slice is 18.75 µs: a lamp at L = 2 is lit for the
+first 37.5 µs and dark for the rest, which the eye integrates to a quarter of
+full brightness at the frame rate.
+
+- The fade runs once per frame in 8.8 fixed point (`lv[]`), so its speed does not
+  depend on the frame rate; the measured frame duration sets the step.
+- `levels = 1` — the panel layer's default, and `--flicker` on the test program —
+  is the plain on/off panel and takes exactly the old code path.
+- Slice boundaries are absolute deadlines taken from the moment the row came on,
+  and a boundary with no lamp at that level is skipped without waking at all. A
+  full row stepping together costs about sixteen GPIO writes at a boundary; a
+  single lamp costs one.
+- The thread sets `PR_SET_TIMERSLACK` to 1 ns. The default 50 µs slack is longer
+  than a slice and would smear the levels; with the tight timer each sleep is the
+  length it says, which is also why a frame is now ~0.70 ms where the same code
+  used to take ~1.17 ms (the slack was inflating every sleep by ~50 µs).
+- Measured cost on the Pi 4, with the switch scan at 10 Hz: ~13 % of one core at
+  1800 frames/s with the glow (a few points above flicker). A slice wakeup costs
+  about 12 µs of CPU and the glow makes ~5 per frame, so the bill is the frame
+  rate first and the glow second. 250 Hz is the floor the design is held to and
+  is well above flicker fusion; 400-800 Hz is a comfortable product target.
 
 ## 6. Pins reserved by other functions — read this before enabling anything
 
@@ -368,6 +554,7 @@ actually gets the panel talking.
 | 1N4148 | 38 | 37 matrix diodes + D37 in the LED supply |
 | Resistor 390 Ω | 16 | one per column |
 | Resistor 820 Ω | 6 | three switch rows, three in the serial divider |
+| Resistor 10 kΩ | 3 | one per LED row net to ground: UDN off-state leakage (3.1.1) |
 | UDN2981A | 1 | DIP-18, 3 of 8 channels used |
 | 40-pin header | 1 | Raspberry Pi |
 | 4-pin header | 2 | J1 I2C, P3 TTL serial |
@@ -375,9 +562,9 @@ actually gets the panel talking.
 
 ## 8. To confirm on the bench
 
-1. Rotary detent codes. The four contacts are coded, not one-per-position; the
-   code table in `operation.md` assumes the first six values. Turn the switch
-   through all detents and record which of col6..col9 read low at each.
+1. ~~Rotary detent codes.~~ Measured. They are plain binary weights on the four
+   contacts, but the rev A board wires them to the columns in the wrong order —
+   see 4.2.1. Software compensates; fix the footprint on the next PCB.
 2. The 4-position and 3-position switches may be the "cheap" variety that can
    briefly close two contacts while passing through. If so, the decoder needs
    cleanup logic (ignore transient double closures) rather than trusting a
