@@ -1,8 +1,9 @@
 arpatest — provenance and licences
-=====================================
+==================================
 
-This directory is a frozen copy of parts of arpanet-zoo, plus one JSON file and
-one shell script of ours. It is not tracked against upstream: a copy is a copy.
+This directory is a frozen copy of parts of arpanet-zoo, plus our own setup files
+and a few named changes to that code. It is not tracked against upstream: a copy
+is a copy.
 
   arpa, lib/, web/, cages/imp/, cages/linux/, tests/
       from arpanet-zoo, github.com/aap/arpanet-zoo
@@ -25,10 +26,29 @@ one shell script of ours. It is not tracked against upstream: a copy is a copy.
       (src/open-simh, built by /opt/imp/install.sh with PANEL=1)
 
   ours
-      network.json         the four-IMP network this kit demonstrates
-      panel-node.sh        which node drives the front panel
-      cages/linux/run.sh   two added lines: a TELNET server on each Linux host, so that
-                           `arpa telnet HOST-n` and the page's button land in a shell
-                           instead of being refused, and a PATH for that shell.
-                           Everything else in that file is upstream's.
-      arpatest.sh          the verbs above
+      network.json           the four-IMP network this kit demonstrates
+      network-arpatest2.json two replicas over two machines (topology only)
+      arpatest.sh            one codebase, several setups (ARPA_SETUP)
+      arpatest2.sh           master/servant configure, deploy, role check, talk
+      panel-node.sh          which IMPs drive a front panel; exec of the simulator
+      cages/linux/run.sh     two added lines: a TELNET server on each Linux host, so
+                             that `arpa telnet HOST-n` and the page's button land in a
+                             shell instead of being refused, and a PATH for that shell.
+                             Everything else in that file is upstream's.
+
+  changes to arpanet-zoo's code (each small, each with its reason)
+      lib/arpazoo.py
+          proc_alive(): when /proc/<pid>/cwd cannot be read because the process
+          executed a file-capability binary (cap_sys_nice makes it undumpable),
+          accept the live pid. Without this a running panel node reads as down.
+          gen(): print the actual runtime path instead of the hardcoded "run/".
+      cages/imp/cage.py
+          env(): export ARPA_PANEL_IMPS from settings.imp.panels, so panel
+          ownership is data read by panel-node.sh.
+          deploy_files(): list a code dir only when it is under the runtime. A
+          code dir in the checkout (our impcode/) travels with the checkout;
+          listing it makes the deploy rsync reject "../".
+      Everything else in those files is upstream's.
+
+  The changes above are ours, not upstream's; they are small and have been
+  offered to aap for arpanet-zoo.

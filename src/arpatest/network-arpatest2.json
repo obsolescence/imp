@@ -1,0 +1,39 @@
+{
+  "name": "arpatest2",
+  "description": "Two replica IMPs (master and servant), one modem line across the LAN",
+  "portoffset": 5000,
+  "runtime": "run-arpatest2",
+
+  "settings": {
+    "imp": {"code": "impcode", "panels": [2, 3]}
+  },
+
+  "sources": {
+    "linux-ncp": {
+      "git": "https://github.com/larsbrinkhoff/linux-ncp", "ref": "f76665b",
+      "note": "already patched in /opt/imp/src/linux-ncp, built by /opt/imp/install.sh"
+    }
+  },
+
+  "imps": [
+    {"number": 2, "site": "MASTER", "machine": "master", "pos": [26.3, 16.6],
+     "note": "this machine's replica, front panel live"},
+    {"number": 3, "site": "SERVANT", "machine": "servant", "pos": [34.2, 16.6],
+     "note": "the other replica, front panel live"}
+  ],
+
+  "lines": [
+    {"imps": [2, 3], "note": "the one modem line between the two replicas"}
+  ],
+
+  "hosts": [
+    {"name": "HOST-2", "imp": 2, "host": 1, "cage": "linux", "machine": "master",
+     "type": "NCP", "server": true, "user": true, "new": true,
+     "os": "linux-ncp: ncpd, ncp-telnet, ncp-ftp, ncp-mailsrv",
+     "hardware": "the host computer (UDP to its IMP)"},
+    {"name": "HOST-3", "imp": 3, "host": 1, "cage": "linux", "machine": "servant",
+     "type": "NCP", "server": true, "user": true, "new": true,
+     "os": "linux-ncp: ncpd, ncp-telnet, ncp-ftp, ncp-mailsrv",
+     "hardware": "the host computer (UDP to its IMP)"}
+  ]
+}

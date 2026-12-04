@@ -53,39 +53,75 @@ network numbers it (`0104`), with the decimal form the program wants (`68`).
 
 ## Stopping it
 
-    ./arpatest.sh down          # the same as: python3 arpa down --force all
+    ./arpatest.sh down          # arpa down --force all
 
-`--force` sends SIGTERM. The gentler path is not available here, and the reason is worth knowing: `arpa down`
-asks each simulator for its `sim>` prompt with its WRU character (Ctrl-E) and then types `q`. Our nodes run
-through `panel-node.sh`, which keeps the simulator as a *child* of a small shell rather than replacing it —
-that shell is what makes `arpa` believe a node is alive, because a binary carrying `cap_sys_nice` cannot have
-its `/proc` entry read back. A process that is not the terminal's owner never initialises the console, so the
-WRU character is echoed and never read, no prompt appears, and `arpa` falls back to SIGTERM.
+`down` sends SIGTERM, which always works: the IMPs keep no state. The orderly path
+works too, and is worth trying first:
 
-Two consequences, both liveable and both worth stating: the page's CONSOLE view on an IMP node shows nothing
-useful, and Ctrl-E at an IMP's console does nothing. Ctrl-\ is not a clean quit either — it is SIGQUIT, which
-kills the simulator (exit code 131) rather than asking it to leave. The fix, if it is ever wanted, is three
-lines in `arpa`'s `proc_alive()`: when `/proc/<pid>/cwd` cannot be read, accept the pid instead of calling the
-node dead, and then `panel-node.sh` can `exec` the simulator again.
+    python3 arpa down all
 
-## A second setup on the same machine
+`panel-node.sh` now execs the simulator, so it owns its terminal: arpa can ask it for
+the `sim>` prompt with its WRU character (Ctrl-E) and then type `q`. (Ctrl-E means
+"return to the sim> prompt"; `q` at that prompt leaves.) A simulator that is already
+parked at the prompt has no fresh prompt to produce, so a second WRU will not stop it -
+type `q` at that console, or use `down --force`.
 
-Copy the directory to `src/<name>/` — the two relative links to `bin/imp` and
-`linux-ncp` are fixed at that depth — and give it a wide `portoffset` in its
-network.json. Wide means thousands: the port scheme packs IMP and line into the
-digits (line 2-3 is 11102↔11103, a host interface 20102↔21102), so an offset of
-100 collides with the first network and one of its lines comes up dead. 5000 was
-clean: both networks ran at once, both carried sessions, and only one of them
-owned the front panel — the other logs `front panel not started (busy)` and runs
-headless, which is the correct behaviour of the shared `/tmp/imp-panel.lock`.
+## One codebase, more setups
+
+`ARPA_SETUP` names the setup. `arpatest` (the default) is `network.json` + `run/`;
+any other name is `network-<name>.json` + `run-<name>/`, plus an optional, gitignored
+`network-<name>.local.json` overlay for that machine's addresses and labels.
+
+    ARPA_SETUP=arpatest2 ./arpatest.sh build
+    ARPA_SETUP=arpatest2 ./arpatest.sh up
+
+Use a wide `portoffset` (thousands, not hundreds): the port scheme packs IMP and line
+into the digits (line 2-3 is 11102<->11103, a host interface 20102<->21102), so +100
+collides with the default network while +5000 was clean.
+
+Which IMPs drive a front panel is data, not a script constant:
+`settings.imp.panels` in the description lists them (arpatest: `[2]`; arpatest2:
+`[2, 3]`). The imp cage exports the list; `panel-node.sh` enables the panel only for
+those IMP numbers, and the shared `/tmp/imp-panel.lock` still arbitrates when two
+setups run on one machine.
+
+## Two replicas on two machines: arpatest2
+
+Two IMP replicas, one modem line over the LAN, one host on each side. The machine the
+script is started on is the **master**: arpa, the page, and IMP 2's panel. The other
+Pi is the **servant**: IMP 3's panel. First start:
+
+    cd /opt/imp/src/arpatest
+    ./arpatest2.sh start
+
+It asks for the servant's `name.local` and IPv4 address, detects this machine's
+address, writes `network-arpatest2.local.json` (gitignored), installs the ssh key
+with `ssh-copy-id` once, builds, deploys the shared tree to the servant, brings both
+IMPs and one host on each side up, and serves the page at `http://<master>:23000/`.
+Later starts reuse the answers; `./arpatest2.sh configure` asks again.
+
+    ./arpatest2.sh status | test | down | web
+    ./arpatest2.sh talk host-2 host-3    # from the master's host
+    ./arpatest2.sh talk host-3 host-2    # from the servant's host
+
+Both panels step 177400 -> 077400 as their line comes up. The two IMPs' `mi1` counters
+track each other, and `hi2` moves on both ends for a session, which is the proof it
+crossed the line between them.
+
+The page belongs on the master: arpa has one control, and a second one on the servant
+inverts the picture (it looks for IMP 2 locally and calls its own machine the servant).
+`arpatest2.sh` refuses to run there and prints the master's address and page URL. To
+swap roles, stop the network, remove the overlay on both Pis, and configure on the new
+master.
 
 ## Limits, stated plainly
 
-  * The modem lines are loopback sockets between processes, not cables. There are
-    no modems in the box and nothing to plug in.
+  * The modem lines are UDP sockets between processes, not cables. In arpatest they
+    are loopback sockets on one machine; in arpatest2 one line crosses the LAN between
+    the two Pis. There are no modems in the box and nothing to plug in.
   * The far end of a TELNET session is a Linux NCP host running ncp-telnet, not a
-    1970s mainframe. It is a real NCP connection across two real IMP hops; the host
-    at the other end is a stub.
+    1970s mainframe. It is a real NCP connection across real IMP hops; the host at
+    the other end is a stub.
   * One TELNET session per host at a time: ncp-telnet -bs serves a single session,
     and the next one is picked up a fraction of a second after the previous ends.
     A second caller arriving during a session is told "Open refused" - that is the
@@ -96,3 +132,6 @@ headless, which is the correct behaviour of the shared `/tmp/imp-panel.lock`.
     on this machine, that is you, with your own files. That is what makes the demo
     worth doing, and it is also why this must stay on a network you trust: a guest
     wifi with access to this port is access to your home directory.
+  * arpatest2's line is only as good as the network between the Pis. WiFi latency and
+    jitter can cost line words; if a line flaps, wire the two machines and re-run
+    `./arpatest2.sh probe servant`.
