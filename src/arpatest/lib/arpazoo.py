@@ -1298,7 +1298,7 @@ def node_env(net, n):
         e.update({'ARPA_IMP': n.number, 'ARPA_CONSOLEPORT': n.port('imp-console')})
     else:
         imp = net.impnum.get(n.imp)
-        imphost = net.addr(n.machine, imp.machine) if imp is not None and not imp.foreign and n.machine else '127.0.0.1'
+        imphost = n.get('address') or (net.addr(n.machine, imp.machine) if imp is not None and not imp.foreign and n.machine else '127.0.0.1')
         e.update({'ARPA_IMP': n.imp, 'ARPA_HOSTINDEX': n.index, 'ARPA_HOST': n.number,
                   'ARPA_HOSTOCT': n.octal,
                   'ARPA_IMPPORT': n.port('imp-host'), 'ARPA_HOSTPORT': n.port('host-imp'),
@@ -1468,7 +1468,8 @@ def imp_config(net, imp, code_dir):
         o.append('set hi%d enabled' % (h.index + 1))
         for opt in host_imp_options(net, h):
             o.append('set hi%d %s' % (h.index + 1, opt))
-        o.append('attach -u hi%d %d:%s:%d' % (h.index + 1, h.port('imp-host'), net.addr(imp.machine, h.machine),
+        o.append('attach -u hi%d %d:%s:%d' % (h.index + 1, h.port('imp-host'),
+                                              h.get('address') or net.addr(imp.machine, h.machine),
                                               h.port('host-imp')))
     o.append('go')
     return '\n'.join(o) + '\n'

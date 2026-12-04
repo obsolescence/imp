@@ -40,6 +40,9 @@ class Cage(CageBase):
     def env(self, node):
         e = super().env(node)
         e['LINUXNCP'] = self.tree()
+        # arpatest: a host marked "old_telnet" serves the 1972 protocol too (run.sh)
+        if node.get('old_telnet'):
+            e['ARPA_OLDTELNET'] = '1'
         return e
 
     def command(self, node):

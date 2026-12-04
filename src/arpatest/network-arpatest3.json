@@ -1,0 +1,41 @@
+{
+  "name": "arpatest3",
+  "description": "MIT-AI on a real PiDP-10 (host 0206) and a Linux NCP host on IMP 4, joined by one line",
+  "portoffset": 15000,
+  "runtime": "run-arpatest3",
+
+  "settings": {
+    "imp": {"code": "impcode", "panels": [6]}
+  },
+
+  "sources": {
+    "linux-ncp": {
+      "git": "https://github.com/larsbrinkhoff/linux-ncp", "ref": "f76665b",
+      "note": "already patched in /opt/imp/src/linux-ncp, built by /opt/imp/install.sh"
+    }
+  },
+
+  "imps": [
+    {"number": 6, "site": "MIT", "pos": [26.3, 16.6],
+     "note": "the replica: its front panel is live, and the PiDP-10 is its host 2 (MIT-AI, 0206)"},
+    {"number": 4, "site": "SANDBOX", "pos": [41.9, 16.6],
+     "note": "the far end: a Linux NCP host stands in for a 1972 host on it"}
+  ],
+
+  "lines": [
+    {"imps": [6, 4], "note": "the replica to the far IMP"}
+  ],
+
+  "hosts": [
+    {"name": "MIT-AI", "imp": 6, "host": 2, "cage": "external",
+     "type": "ITS", "os": "ITS 1652, MIT-AI", "hardware": "the PiDP-10 at mit.local",
+     "server": true, "user": true, "old_telnet": true,
+     "imp_options": ["convert"],
+     "note": "a real machine arpa does not run: it watches IMP 6 hi3; the address is in network-arpatest3.local.json"},
+    {"name": "LINUX", "imp": 4, "host": 1, "cage": "linux",
+     "type": "NCP", "os": "linux-ncp: ncpd, ncp-telnet, ncp-ftp, ncp-mailsrv",
+     "hardware": "the host computer (UDP to its IMP)",
+     "server": true, "user": true, "new": true, "old_telnet": true,
+     "note": "its old-style TELNET server on socket 1 answers MIT-AI's :NCPTN 104"}
+  ]
+}

@@ -87,6 +87,9 @@ talk() {
 
 case "${1:-start}" in
     talk)   shift; talk "$@" ;;
+    # the zoo's own verb: it starts the client on the first Linux host and gives
+    # it -o for a target marked old_telnet (MIT-AI over NCP needs socket 1)
+    telnet) shift; exec $ARPA telnet "$@" ;;
     build)  build ;;
     start)  build && $ARPA up all && exec $ARPA web --bind 0.0.0.0 ;;
     up)     exec $ARPA up all ;;

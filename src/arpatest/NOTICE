@@ -31,10 +31,12 @@ is a copy.
       arpatest.sh            one codebase, several setups (ARPA_SETUP)
       arpatest2.sh           master/servant configure, deploy, role check, talk
       panel-node.sh          which IMPs drive a front panel; exec of the simulator
-      cages/linux/run.sh     two added lines: a TELNET server on each Linux host, so
-                             that `arpa telnet HOST-n` and the page's button land in a
-                             shell instead of being refused, and a PATH for that shell.
-                             Everything else in that file is upstream's.
+      cages/linux/run.sh     a TELNET server on each Linux host (so `arpa telnet
+                             HOST-n` and the page's button land in a shell), a PATH
+                             for that shell, and, for a host an ITS dials, socket 23
+                             served with -n (new TELNET/IAC) and socket 1 with -o
+                             (old TELNET); see doc/its-to-linux-telnet.md. Everything
+                             else in that file is upstream's.
 
   changes to arpanet-zoo's code (each small, each with its reason)
       lib/arpazoo.py
