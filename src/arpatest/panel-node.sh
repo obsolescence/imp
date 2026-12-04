@@ -1,39 +1,35 @@
 #!/bin/sh
-# arpatest: the replica's node drives the panel, the other three run headless.
+# arpatest: which IMPs drive a front panel is data, not a number in this script.
 #
 # arpanet-zoo looks for a simulator at run/ext/open-simh/BIN/h316 and runs it
-# once per IMP node. arpa sets ARPA_IMP in every IMP node's environment, so the
-# node number is the only thing that decides whether the GPIO belongs to this
-# instance. With ARPA_IMP unset (running this by hand) it is simply the
-# simulator with its panel on, which is what a single machine wants.
+# once per IMP node. arpa sets ARPA_IMP in every IMP node's environment; the
+# description's settings.imp.panels (exported as ARPA_PANEL_IMPS by the imp
+# cage) lists the IMP numbers whose panel is real on this machine. With ARPA_IMP
+# unset (running this by hand) it is simply the simulator with its panel on,
+# which is what a single machine wants.
 #
-# The simulator runs as a CHILD of this script, not as the script's exec. Why:
-# arpa decides whether a node is alive from the process id it recorded *and*
-# that process's working directory, read back through /proc. A binary carrying
-# the real-time capability (cap_sys_nice) runs with its memory marked
-# undumpable, and then no other process may read its /proc entry - so the
-# simulator would report as dead for ever. This shell has no capabilities, so its
-# /proc entry is readable; arpa sees the node alive, and arpa's console and WRU
-# still reach the simulator, which shares the pane's terminal.
+# The simulator runs as this script's process (exec), so it owns the pane's
+# terminal. That is what initialises its console: the WRU character that brings
+# back the sim> prompt, DDT, and the page's CONSOLE. A binary carrying the
+# real-time capability (cap_sys_nice) runs undumpable, so arpa cannot read
+# /proc/<pid>/cwd to judge the node alive; lib/arpazoo.py proc_alive() accepts
+# pid-alive when that read is denied, which is what keeps status honest.
 self=$(readlink -f "$0")
 here=$(cd "$(dirname "$self")" && pwd)
 bin="$here/../../bin/imp"          # linked there by /opt/imp/install.sh
 
-case "${ARPA_IMP:-2}" in
-  2)  ;;
-  *)  echo "arpatest: IMP $ARPA_IMP headless (the panel belongs to IMP 2)" >&2
-      IMP_PANEL=0
-      export IMP_PANEL ;;
+case "${ARPA_IMP:-}" in
+  "")
+      ;;                                # manual run: the panel is on
+  *)
+      case " ${ARPA_PANEL_IMPS:-} " in
+        *" $ARPA_IMP "*)
+            ;;                          # this IMP has a real panel here
+        *)
+            echo "arpatest: IMP $ARPA_IMP headless (panel list: ${ARPA_PANEL_IMPS:-none})" >&2
+            IMP_PANEL=0
+            export IMP_PANEL ;;
+      esac ;;
 esac
 
-# The `<&0` matters: a non-interactive shell gives a background job /dev/null as
-# its standard input, and then the simulator can never see its console keys - not
-# the WRU character that brings back the sim> prompt, not the console commands a
-# visitor types at DDT. Re-stating fd 0 explicitly keeps the pane's terminal.
-"$bin" "$@" <&0 &
-child=$!
-trap 'kill $child 2>/dev/null' TERM INT HUP
-wait "$child"
-status=$?
-wait "$child" 2>/dev/null            # reap it if the trap interrupted us
-exit "$status"
+exec "$bin" "$@"

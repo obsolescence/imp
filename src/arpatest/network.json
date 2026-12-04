@@ -5,7 +5,7 @@
   "runtime": "run",
 
   "settings": {
-    "imp": {"code": "impcode"}
+    "imp": {"code": "impcode", "panels": [2]}
   },
 
   "sources": {

@@ -1077,8 +1077,16 @@ def proc_alive(pid, cwd=None):
             st = f.read().rsplit(')', 1)[1].split()[0]
         if st == 'Z':
             return False
-        if cwd and os.path.realpath(os.readlink('/proc/%d/cwd' % pid)) != os.path.realpath(cwd):
-            return False
+        if cwd:
+            try:
+                got = os.path.realpath(os.readlink('/proc/%d/cwd' % pid))
+            except PermissionError:
+                # A binary carrying a file capability runs undumpable: even its
+                # owner cannot read /proc/<pid>/cwd. The pid is the evidence; the
+                # pid file is arpa's own and the process is the node's window.
+                got = None
+            if got is not None and got != os.path.realpath(cwd):
+                return False
         return True
     except (OSError, ValueError, IndexError):
         return False
@@ -1525,8 +1533,9 @@ def gen(net, quiet=False):
         import arpaview
         arpaview.write_out(net)         # what our bridges publish (lib/arpaview.py)
     if not quiet:
+        runrel = os.path.relpath(net.run, REPO)
         for c in changed:
-            print('wrote run/' + c)
+            print('wrote ' + os.path.join(runrel, c))
         if not changed:
             print('arpa gen: everything up to date (%s)' % net.gen)
         for x in net.warnings():

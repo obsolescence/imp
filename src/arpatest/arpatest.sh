@@ -20,6 +20,32 @@ ARPA="python3 $HERE/arpa"
 
 die() { printf 'arpatest: %s\n' "$1" >&2; exit 1; }
 
+# One codebase, several setups. ARPA_SETUP picks the description and runtime:
+#   arpatest   network.json + run/              (the kit's default, unchanged)
+#   <name>     network-<name>.json + run-<name>/
+# A <name> setup may add a gitignored network-<name>.local.json overlay holding
+# this machine's addresses and labels; arpa merges it over the base description.
+SETUP=${ARPA_SETUP:-arpatest}
+case "$SETUP" in
+    arpatest)
+        NETWORK=$HERE/network.json
+        OVERLAY=$HERE/network.local.json
+        RUN=$HERE/run ;;
+    *)
+        NETWORK=$HERE/network-$SETUP.json
+        OVERLAY=$HERE/network-$SETUP.local.json
+        RUN=$HERE/run-$SETUP ;;
+esac
+[ -f "$NETWORK" ] || die "no description $NETWORK"
+if [ -f "$OVERLAY" ]; then
+    ARPA_NETWORK="$NETWORK:$OVERLAY"; export ARPA_NETWORK
+elif [ "$SETUP" = arpatest ]; then
+    unset ARPA_NETWORK              # the zoo's own network.json + network.local.json
+else
+    ARPA_NETWORK="$NETWORK"; export ARPA_NETWORK
+fi
+ARPA_RUN=$RUN; export ARPA_RUN
+
 build() {
     [ -x "$ROOT/bin/imp" ] || die "no simulator: run $ROOT/install.sh first"
     for p in src/ncpd apps/ncp-telnet apps/ncp-ftp apps/ncp-mailsrv; do
@@ -28,13 +54,13 @@ build() {
     command -v python3 >/dev/null 2>&1 || die "python3 is missing"
     command -v tmux    >/dev/null 2>&1 || die "tmux is missing"
 
-    mkdir -p "$HERE/run/ext/open-simh/BIN"
+    mkdir -p "$RUN/ext/open-simh/BIN"
     chmod +x "$HERE/panel-node.sh"
-    ln -sfn ../../../../panel-node.sh        "$HERE/run/ext/open-simh/BIN/h316"
-    ln -sfn ../../../linux-ncp               "$HERE/run/ext/linux-ncp"
+    ln -sfn ../../../../panel-node.sh        "$RUN/ext/open-simh/BIN/h316"
+    ln -sfn ../../../linux-ncp               "$RUN/ext/linux-ncp"
 
     echo "links:"
-    ls -l "$HERE/run/ext/open-simh/BIN/h316" "$HERE/run/ext/linux-ncp" | sed 's/^/  /'
+    ls -l "$RUN/ext/open-simh/BIN/h316" "$RUN/ext/linux-ncp" | sed 's/^/  /'
     echo "generating the IMP configurations and host tables:"
     $ARPA gen || exit 1
     echo
@@ -49,10 +75,10 @@ talk() {
     from=$1; to=$2
     [ -n "$from" ] && [ -n "$to" ] ||
         die "usage: ./arpatest.sh talk FROM TO   (e.g. talk host-2 host-4)"
-    sock="$HERE/run/nodes/$(echo "$from" | tr 'A-Z' 'a-z')/ncp.sock"
+    sock="$RUN/nodes/$(echo "$from" | tr 'A-Z' 'a-z')/ncp.sock"
     [ -S "$sock" ] || die "$from is not up, or is not a Linux host (no $sock)"
     name=$(echo "$to" | tr 'a-z' 'A-Z')
-    oct=$(awk -F, -v n="$name" '$2 == n { print $1 }' "$HERE/run/gen/hosts-tenex.txt")
+    oct=$(awk -F, -v n="$name" '$2 == n { print $1 }' "$RUN/gen/hosts-tenex.txt")
     [ -n "$oct" ] || die "no host $to in this network (./arpatest.sh status)"
     dec=$((0$oct))                       # the table is octal, ncp-telnet wants decimal
     echo "TELNET from $from to $to (address 0$oct = $dec)" >&2
@@ -71,5 +97,9 @@ case "${1:-start}" in
     status) exec $ARPA status ;;
     test)   exec $ARPA test ;;
     web)    exec $ARPA web --bind 0.0.0.0 ;;
+    deploy) shift; exec $ARPA deploy "$@" ;;
+    probe)  shift; exec $ARPA probe "$@" ;;
+    machines) exec $ARPA machines ;;
+    arpa)   shift; exec $ARPA "$@" ;;
     *)      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ; exit 2 ;;
 esac

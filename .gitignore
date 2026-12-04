@@ -7,6 +7,9 @@ __pycache__/
 
 # arpatest: generated network state (configs, logs, pids, sockets, tmux socket)
 src/arpatest/run/
+src/arpatest/run-*/
+# arpatest: this machine's answers (addresses, labels) for a multi-machine setup
+src/arpatest/*.local.json
 
 # linux-ncp: built programs, made by /opt/imp/install.sh
 src/linux-ncp/src/ncpd

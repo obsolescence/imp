@@ -52,7 +52,15 @@ class Cage(CageBase):
         return os.path.join(self.net.ext, 'open-simh', 'BIN', 'h316')
 
     def deploy_files(self):
-        return [self.h316(), self.code_dir()]
+        files = [self.h316()]
+        c = self.code_dir()
+        # A code dir under the runtime (the zoo's tenex-zoo default) is not in
+        # the checkout, so it must travel as a binary. A code dir in the
+        # checkout (settings.imp.code, as arpatest ships impcode/) is already
+        # sent by the checkout rsync; listing it here makes rsync reject "../".
+        if os.path.realpath(c).startswith(os.path.realpath(self.net.run) + os.sep):
+            files.append(c)
+        return files
 
     def installed(self, node):
         return os.access(self.h316(), os.X_OK) and os.path.exists(os.path.join(self.code_dir(), 'impcode.simh'))
@@ -72,6 +80,10 @@ class Cage(CageBase):
         e['H316_STATUS'] = os.path.join(node.dir, 'status')
         # and the routing table (an H316 built before this only ignores it)
         e['H316_STATUS_MEM'] = '%o:%d' % (RUT, NIMP)
+        # which IMP numbers have a real front panel on this machine: data from
+        # the description, read by panel-node.sh (settings.imp.panels)
+        e['ARPA_PANEL_IMPS'] = ' '.join(str(x) for x in
+                                        ((self.net.settings.get('imp') or {}).get('panels') or []))
         return e
 
     def read_status(self, node):
